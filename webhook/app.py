@@ -250,6 +250,56 @@ def home():
     return "Hamqadam Printers WhatsApp agent is running.", 200
 
 
+@app.route("/privacy", methods=["GET"])
+def privacy_policy():
+    """Privacy Policy page for the Hamqadam Printers WhatsApp agent.
+
+    Meta needs a public Privacy Policy URL to publish the app.
+    Plain and short, in English.
+    """
+    html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy - Hamqadam Printers &amp; e Stamp Vendor</title>
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; color: #222; line-height: 1.6; }
+h1 { font-size: 26px; }
+h2 { font-size: 18px; margin-top: 28px; }
+p, li { font-size: 15px; }
+</style>
+</head>
+<body>
+<h1>Privacy Policy</h1>
+<p>Last updated: 2 December 2026</p>
+<p>This Privacy Policy is for Hamqadam Printers &amp; e Stamp Vendor, Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan, Khyber Pakhtunkhwa, Pakistan. Owner: Syed Abdur Rahman. WhatsApp: +92 337 2154428. Shop timing: 9am to 6pm, Monday to Saturday. Sunday closed.</p>
+
+<h2>What we collect</h2>
+<p>When you send us a message on WhatsApp, we receive your phone number and the content of your message. If you send us a document, photo, or voice message for a service, we receive that too. We do not collect any other information about you.</p>
+
+<h2>How we use it</h2>
+<p>We use your message only to reply to you and to provide the service you asked for, such as e stamp paper, domicile, police clearance, arm licence, driving licence, vehicle transfer, NADRA e-Sahulat, biometric, online applies, legal writing, graphics and logo design, website design, photo and document editing, scanning, translation, and notarisation. We do not use your information for any other purpose.</p>
+
+<h2>Sharing</h2>
+<p>We do not sell your information. We do not share it with anyone, except Meta and WhatsApp, because they deliver the messages between you and us. That is the only sharing, and only so your message can reach us and our reply can reach you.</p>
+
+<h2>How long we keep it</h2>
+<p>We keep your messages only as long as needed to complete your work and to answer any follow-up question about it. After that, we delete them when you ask us to.</p>
+
+<h2>Ask for deletion</h2>
+<p>If you want your messages or information deleted, send us a message on WhatsApp at +92 337 2154428 and ask for deletion, or visit our shop at Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan. We will delete it.</p>
+
+<h2>Contact us</h2>
+<p>Hamqadam Printers &amp; e Stamp Vendor<br>
+Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan, Khyber Pakhtunkhwa, Pakistan<br>
+WhatsApp: +92 337 2154428<br>
+Timing: 9am to 6pm, Monday to Saturday. Sunday closed.</p>
+</body>
+</html>"""
+    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
+
+
 @app.route("/webhook", methods=["GET"])
 def verify_webhook():
     """Meta's check: GET /webhook?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...
