@@ -246,8 +246,31 @@ def send_whatsapp_message(to, body):
 
 @app.route("/", methods=["GET"])
 def home():
-    """Simple check that the server is running."""
-    return "Hamqadam Printers WhatsApp agent is running.", 200
+    """Simple check that the server is running, with the shop logo."""
+    html = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+<link rel="shortcut icon" type="image/x-icon" href="/static/favicon.ico">
+<title>Hamqadam Printers &amp; e Stamp Vendor</title>
+<style>
+body { font-family: Arial, Helvetica, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; color: #222; line-height: 1.6; text-align: center; }
+img.logo { width: 220px; height: auto; }
+</style>
+</head>
+<body>
+<img class="logo" src="/static/logo.png" alt="Hamqadam Printers logo">
+<h1>Hamqadam Printers &amp; e Stamp Vendor</h1>
+<p>Hamqadam Printers WhatsApp agent is running.</p>
+<p>Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan.<br>
+9am to 6pm, Monday to Saturday. Sunday closed.<br>
+WhatsApp: +92 337 2154428</p>
+<p><a href="/privacy">Privacy Policy</a></p>
+</body>
+</html>"""
+    return html, 200, {"Content-Type": "text/html; charset=utf-8"}
 
 
 @app.route("/privacy", methods=["GET"])
@@ -262,15 +285,19 @@ def privacy_policy():
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/x-icon" href="/static/favicon.ico">
+<link rel="shortcut icon" type="image/x-icon" href="/static/favicon.ico">
 <title>Privacy Policy - Hamqadam Printers &amp; e Stamp Vendor</title>
 <style>
 body { font-family: Arial, Helvetica, sans-serif; max-width: 700px; margin: 40px auto; padding: 0 20px; color: #222; line-height: 1.6; }
+img.logo { width: 180px; height: auto; display: block; margin: 0 auto 10px; }
 h1 { font-size: 26px; }
 h2 { font-size: 18px; margin-top: 28px; }
 p, li { font-size: 15px; }
 </style>
 </head>
 <body>
+<img class="logo" src="/static/logo.png" alt="Hamqadam Printers logo">
 <h1>Privacy Policy</h1>
 <p>Last updated: 2 December 2026</p>
 <p>This Privacy Policy is for Hamqadam Printers &amp; e Stamp Vendor, Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan, Khyber Pakhtunkhwa, Pakistan. Owner: Syed Abdur Rahman. WhatsApp: +92 337 2154428. Shop timing: 9am to 6pm, Monday to Saturday. Sunday closed.</p>
