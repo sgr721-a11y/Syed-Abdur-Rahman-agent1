@@ -113,6 +113,56 @@ def _unmark_seen(message_id):
         SEEN_MESSAGES.pop(message_id, None)
 
 
+# Conversation history, per sender number: a list of {"role": "user"/
+# "assistant", "text": ...} turns, in order. Only the last 10 turns
+# (20 messages: a user message and the reply to it) are kept, so the
+# AI gets context without the prompt growing too large or slow. This
+# lives in the server's memory, like the pending requests above, and
+# will move to the database with them. The boss's history is kept
+# under BOSS_NUMBER in the same dict.
+CONVERSATIONS = {}
+MAX_HISTORY_TURNS = 10
+
+
+def _add_turn(sender, role, text):
+    """Append one turn to a sender's history, keeping the last 10.
+
+    Empty text adds nothing. The list is trimmed to the last 10 turns
+    (20 messages), so it never grows without bound.
+    """
+    if not sender or not (text or "").strip():
+        return
+    turns = CONVERSATIONS.setdefault(sender, [])
+    turns.append({"role": role, "text": text})
+    del turns[: max(0, len(turns) - MAX_HISTORY_TURNS * 2)]
+
+
+def _history_text(sender):
+    """The conversation history as readable lines, for logging."""
+    lines = []
+    for turn in CONVERSATIONS.get(sender, []):
+        who = "Client" if turn["role"] == "user" else "Assistant"
+        lines.append(f"{who}: {turn['text']}")
+    return "\n".join(lines)
+
+
+def _history_contents(history):
+    """Prior turns as Gemini multi-turn contents (user/model roles).
+
+    Leading assistant turns are dropped, so the contents always start
+    with a user turn, which the Gemini API requires.
+    """
+    contents = []
+    started = False
+    for turn in history or []:
+        role = "user" if turn["role"] == "user" else "model"
+        if not started and role != "user":
+            continue
+        started = True
+        contents.append({"role": role, "parts": [{"text": turn["text"]}]})
+    return contents
+
+
 # Unique request ids for price approvals: HAM-PRICE-2026-0001,
 # HAM-PRICE-2026-0002, and so on. The counter is in the server's
 # memory for now, like the pending requests; it will move to the
@@ -674,7 +724,10 @@ AI_SYSTEM_PROMPT = (
     "Never say you are an AI, a language model, Gemini or Muse. Never claim "
     "you sent a message, contacted the boss, saved a record, or completed an "
     "order unless it was actually done. Never share one customer's information "
-    "with another customer."
+    "with another customer. "
+    "Remember what the customer already told you in this conversation and "
+    "do not ask for it again. If the customer corrects something, "
+    "acknowledge the correction and use the corrected information."
 )
 
 # The boss (business owner) talks to the same assistant, but as the
@@ -699,15 +752,21 @@ BOSS_AI_SYSTEM_PROMPT = (
     "say so honestly instead of inventing it. Never invent a price, a "
     "client, or an order. Never claim you sent a message or told a client "
     "something unless the summary says it was done. Keep the reply short, "
-    "two or three lines."
+    "two or three lines. "
+    "Remember what the boss already told you in this conversation. If the "
+    "boss corrects something, acknowledge it and use the corrected "
+    "information."
 )
 
 
-def ai_reply(text):
+def ai_reply(text, history=None):
     """Ask the free AI for a reply. Returns the reply text, or None.
 
     None means: no key set, the AI call failed, or the answer came back
-    empty. The caller then uses the reply rules instead.
+    empty. The caller then uses the reply rules instead. `history` is
+    a list of prior {"role", "text"} turns (not including the current
+    message); they are sent as multi-turn contents so the AI remembers
+    the conversation instead of answering each message on its own.
     """
     if not GEMINI_API_KEY or not (text or "").strip():
         return None
@@ -716,9 +775,11 @@ def ai_reply(text):
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
         )
+        contents = _history_contents(history)
+        contents.append({"role": "user", "parts": [{"text": text}]})
         payload = {
             "system_instruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]},
-            "contents": [{"parts": [{"text": text}]}],
+            "contents": contents,
             "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
         }
         response = requests.post(url, json=payload, timeout=10)
@@ -740,14 +801,16 @@ def ai_reply(text):
         return None
 
 
-def ai_boss_reply(boss_text, context):
+def ai_boss_reply(boss_text, context, history=None):
     """Ask the AI for a reply to the boss. Returns the reply, or None.
 
     The boss's message and a summary of the pending requests and
     confirmed orders are given as context, so the reply answers the
     boss's actual question instead of repeating one canned line.
-    None means the AI was unavailable; the caller then uses a short
-    honest fallback instead.
+    `history` is a list of prior {"role", "text"} turns (not including
+    the current message); they are sent as multi-turn contents so the
+    AI remembers the conversation with the boss. None means the AI was
+    unavailable; the caller then uses a short honest fallback instead.
     """
     if not GEMINI_API_KEY or not (boss_text or "").strip():
         return None
@@ -756,12 +819,14 @@ def ai_boss_reply(boss_text, context):
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
         )
+        contents = _history_contents(history)
+        contents.append({"role": "user", "parts": [{"text": (
+            f"Boss ka message: {boss_text}\n\n"
+            f"Pending aur confirmed ka record:\n{context}"
+        )}]})
         payload = {
             "system_instruction": {"parts": [{"text": BOSS_AI_SYSTEM_PROMPT}]},
-            "contents": [{"parts": [{"text": (
-                f"Boss ka message: {boss_text}\n\n"
-                f"Pending aur confirmed ka record:\n{context}"
-            )}]}],
+            "contents": contents,
             "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
         }
         response = requests.post(url, json=payload, timeout=10)
@@ -1183,6 +1248,9 @@ def handle_boss_message(message):
     if not boss_text:
         return True
 
+    # Remember this turn, so the next reply has context.
+    _add_turn(BOSS_NUMBER, "user", boss_text)
+
     # Classify first: commands need no target client, and a general
     # message must never be treated as a price.
     category = _classify_boss_message(boss_text, len(PENDING_PRICES))
@@ -1343,7 +1411,10 @@ def handle_boss_message(message):
                 "Boss ne aap ki darkhwast dekh li hai, price jald batata hun.",
             )
         context = _pending_list_text() + "\n\n" + _orders_list_text()
-        reply = ai_boss_reply(boss_text, context)
+        reply = ai_boss_reply(
+            boss_text, context,
+            history=CONVERSATIONS.get(BOSS_NUMBER, [])[:-1],
+        )
         if not reply:
             reply = (
                 "Ji boss, aap ka message mil gaya hai. "
@@ -1351,6 +1422,8 @@ def handle_boss_message(message):
                 f"ki request {entry['stage']} stage par hai."
             )
         _tell_boss(reply)
+        # Remember the reply, so the next message has context.
+        _add_turn(BOSS_NUMBER, "assistant", reply)
     return True
 
 
@@ -1735,6 +1808,11 @@ def receive_webhook():
                                 "script (not Roman Urdu)."
                             )
 
+                    # Remember this turn, so the next reply has context.
+                    # (Empty text adds nothing: stickers, locations and
+                    # contacts carry no words to remember.)
+                    _add_turn(sender, "user", text)
+
                     # 1c) Price relay and order flow. The client may be
                     # answering the boss's question, accepting or declining
                     # a price, asking about an order that is waiting, or
@@ -1995,7 +2073,10 @@ def receive_webhook():
                             "sent to the boss for confirmation. Do not ask "
                             "about the price again.]"
                         )
-                    reply = ai_reply(ai_prompt)
+                    reply = ai_reply(
+                        ai_prompt,
+                        history=CONVERSATIONS.get(sender, [])[:-1],
+                    )
                     if reply:
                         reply = _strip_unwanted_greeting(reply, text)
                     if reply:
@@ -2005,6 +2086,8 @@ def receive_webhook():
                         print("Reply source: rules", flush=True)
                         ai_used = False
                         reply = fallback if fallback is not None else generate_reply(text)
+                    # Remember the reply, so the next message has context.
+                    _add_turn(sender, "assistant", reply)
 
                     # 3) Voice note in: voice note out. The voice is
                     # made from the same reply, in Urdu script. Making
