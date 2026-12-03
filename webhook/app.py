@@ -48,7 +48,7 @@ PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "1442990835572020")
 # AI call fails for any reason, the reply rules below answer instead, so
 # clients always get a reply.
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-GEMINI_MODEL = "gemini-flash-latest"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GRAPH_URL = "https://graph.facebook.com/v22.0"
 
 SHOP_ADDRESS = (
