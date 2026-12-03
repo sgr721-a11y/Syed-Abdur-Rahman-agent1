@@ -655,7 +655,7 @@ def transcribe_audio(audio_bytes, mime_type):
         return None
 
 
-def mark_read_and_typing(message_id):
+def mark_read_and_typing(message_id, indicator="text"):
     """Mark the client's message as read (blue ticks) and show the typing
     animation ("typing...") on their phone, in one call.
 
@@ -675,7 +675,7 @@ def mark_read_and_typing(message_id):
         "messaging_product": "whatsapp",
         "status": "read",
         "message_id": message_id,
-        "typing_indicator": {"type": "text"},
+        "typing_indicator": {"type": indicator},
     }
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=15)
@@ -1127,7 +1127,7 @@ def receive_webhook():
                         text = ""
                         ai_prompt = (
                             "The client sent a message of a type you "
-                            "cannot see. Reply in polite Urdu and ask "
+                            "cannot see. Reply in polite Urdu and ask 
                             "which service they need."
                         )
                         fallback = (
@@ -1138,11 +1138,14 @@ def receive_webhook():
                     # 1) Blue ticks + typing animation on the client's
                     # phone, so they see the message was read and that
                     # someone is typing.
-                    mark_read_and_typing(message_id)
+                    mark_read_and_typing(message_id
+                                             message_id, "audio" if msg_type == "audio" else "text"
+                                        )
 
                     # 1b) Voice note: listen to it first, so the reply
                     # answers what the client actually said.
-                    transcript = None
+                    transcript = Non
+                  
                     if msg_type == "audio":
                         if audio_media_id:
                             audio_bytes = download_whatsapp_media(audio_media_id)
