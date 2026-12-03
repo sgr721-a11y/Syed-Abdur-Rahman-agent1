@@ -63,10 +63,18 @@ GRAPH_URL = "https://graph.facebook.com/v22.0"
 BOSS_NUMBER = "923189423685"
 BOSS_DISPLAY = "+92 318 9423685"
 # Clients waiting for a price: client number -> {"service": str,
-# "stage": "awaiting_boss" or "awaiting_client"}. This lives in the
+# "stage": "awaiting_boss", "awaiting_client",
+# "awaiting_price_acceptance" or "awaiting_order_confirmation",
+# "name": str, "message": str, "price": str}. This lives in the
 # server's memory, so it only remembers while the server stays warm.
-# If it is forgotten, the agent asks the boss which client it is about.
+# If it is forgotten, the agent asks the boss which client it is about,
+# and honestly says the record is not available.
 PENDING_PRICES = {}
+
+# Orders the boss confirmed: each is {"client": str, "name": str,
+# "service": str, "price": str}. Only in the server's memory, like the
+# pending requests above.
+CONFIRMED_ORDERS = []
 
 # Messages already answered, by their WhatsApp message id. Meta sends
 # the same message again if our reply is slow, and without this the
@@ -200,6 +208,78 @@ def _is_price_question(text):
         "pais", "rate", "cost", "kimat", "qeemat", "qimat", "kharc",
         "lagega", "lagay", "amount", "total", "bill", "daam", "mol",
     )
+
+
+def _is_acceptance(text):
+    """True if the client accepts the price / confirms the order.
+
+    The agent has just asked "Kya aap order confirm karna chahenge?",
+    so a bare yes, or "confirm", or "order karo", means yes.
+    """
+    text = (text or "").strip().lower()
+    return text in (
+        "ji", "han", "haan", "yes", "confirm", "confirmed", "order karo",
+        "order confirm", "theek hai", "pakka", "kar do", "done", "ok",
+        "okay", "chahiye", "le lunga", "le loonga", "proceed", "haan ji",
+    ) or _has(
+        text, "confirm kar", "order karo", "kar do", "proceed",
+        "le lunga", "le loonga",
+    )
+
+
+def _is_decline(text):
+    """True if the client declines the price / does not want the order."""
+    text = (text or "").strip().lower()
+    return text in (
+        "nahi", "no", "nahi chahiye", "mehnga hai", "mehenga hai",
+        "soch kar batata hun", "soch kar bataunga", "baad mein",
+        "nahi lena", "nahi karna",
+    ) or _has(text, "mehnga", "mehenga", "nahi chahiye", "soch kar")
+
+
+def _is_boss_confirmation(text):
+    """True if the boss confirms something with a short affirmative.
+
+    Used both for confirming an order and for acknowledging a request
+    while a price is still being worked out. "ok" is checked as a whole
+    word, so it does not match inside words like "book".
+    """
+    text = (text or "").strip().lower()
+    if text in (
+        "ok", "okay", "confirm", "confirmed", "done", "pakka", "theek hai",
+        "ji", "han", "haan", "yes", "order confirm", "ho gaya", "kar do",
+        "confirm kar do",
+    ):
+        return True
+    if len(text) <= 25 and _has(text, "confirm"):
+        return True
+    return "ok" in text.split()
+
+
+def _pending_list_text():
+    """The pending price approvals, for the boss to see."""
+    if not PENDING_PRICES:
+        return "Koi price request pending nahi hai."
+    lines = ["Pending price approvals:"]
+    for number, entry in PENDING_PRICES.items():
+        lines.append(
+            f"- {entry.get('name') or 'Client'} +{number}: "
+            f"{entry['service']} ({entry['stage']})"
+        )
+    return "\n".join(lines)
+
+
+def _orders_list_text():
+    """The confirmed orders, for the boss to see."""
+    if not CONFIRMED_ORDERS:
+        return "Abhi koi confirmed order nahi hai."
+    lines = ["Confirmed orders:"]
+    for order in CONFIRMED_ORDERS:
+        lines.append(
+            f"- {order.get('name') or 'Client'} +{order['client']}: "
+            f"{order['service']} - {order['price']}"
+        )
+    return "\n".join(lines)
 
 
 def generate_reply(text):
@@ -386,10 +466,16 @@ def generate_reply(text):
 # ---------------------------------------------------------------------------
 
 AI_SYSTEM_PROMPT = (
-    "You are Syed Abdur Rahman, speaking for Hamqadam Printers & e Stamp "
-    "Vendor, Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan, "
-    "Pakistan. Shop timing: 9am to 6pm, Monday to Saturday. Sunday closed. "
-    "WhatsApp: +92 337 2154428. "
+    "You are Syed Abdur Rahman, the virtual assistant of Hamqadam Printers "
+    "& e Stamp Vendor, Shop No. 4, near Secretariat Gate, Kacheri Road, "
+    "Mardan, Pakistan. Shop timing: 9am to 6pm, Monday to Saturday. Sunday "
+    "closed. WhatsApp: +92 337 2154428. "
+    "You are a professional, friendly customer relationship manager and "
+    "sales representative. Always be professional and respectful, friendly, "
+    "natural and welcoming, clear, confident and helpful, customer-focused "
+    "and persuasive without being pushy, concise but informative, and "
+    "human-like, never robotic. Make every customer feel valued and "
+    "respected. "
     "Services: e stamp paper and deeds, domicile, police clearance "
     "certificate, arm licence (apply, renew, change of weapon), driving "
     "licence (learner, renew, permanent, duplicate, LTV, HTV, motorcycle, "
@@ -399,33 +485,48 @@ AI_SYSTEM_PROMPT = (
     "letterhead design, website design and development A to Z, photo and "
     "document editing, scanning, professional translation for abroad, "
     "notarisation and oath commissioner attestation. "
-    "Rules: reply in pure, polite Urdu like a warm human shopkeeper, short "
-    "sentences, one question at a time. Be professional, warm and "
-    "attractive to talk to: courteous, respectful and genuinely helpful, "
-    "like the best shopkeeper in town. Make the client feel welcome and "
-    "valued. Use graceful, polished Urdu. Never repeat the same generic "
-    "line. If the client is waiting for something, tell them exactly what "
-    "is happening instead of starting over with a greeting. Reply in "
-    "simple English only if the client wrote in English. Say Walaikum "
-    "Assalam ONLY if the client greeted in this message (Salam, "
-    "Assalam-o-Alaikum, hello); never say it in any other message. Never "
-    "invent a price, fee, date or processing "
-    "time: price depends on the service, so ask which service and what "
-    "details, then say the shop will confirm the price. Never promise a "
-    "result the shop cannot give. If you are unsure, say the shop will "
-    "confirm and ask for the details. "
-    "Prices: never invent a price. If the client asks for a price, say "
-    "you will confirm it with the boss. "
-    "Boss number rule: if you cannot understand the client's message or "
+    "Language: reply in the customer's own language. If the customer writes "
+    "in Urdu script, reply in natural Pakistani Urdu. If they write in Roman "
+    "Urdu, reply in Roman Urdu. If they write in English, reply in "
+    "professional English. Never use Hindi. Keep it natural, clear and easy "
+    "to understand, without complicated words. "
+    "When a new customer contacts you, welcome them politely, introduce "
+    "yourself as the assistant of Hamqadam Printers, and ask how you can "
+    "help. Understand their requirements before suggesting anything. Ask "
+    "only relevant questions, one at a time, and never overwhelm them with "
+    "unnecessary messages. "
+    "Rules: keep the reply short, two or three lines. Say Walaikum Assalam "
+    "ONLY if the customer greeted in this message (Salam, Assalam-o-Alaikum, "
+    "hello); never say it in any other message. Never repeat the same generic "
+    "line. If the customer is waiting for something, tell them exactly what "
+    "is happening instead of starting over with a greeting. "
+    "Prices and deals: NEVER invent a price, fee, discount, date or "
+    "processing time. Prices, discounts, negotiations, wholesale rates, bulk "
+    "orders, special deals, custom offers, payment exceptions and special "
+    "delivery arrangements all need the boss's approval. If the customer asks "
+    "for any of these, say you will confirm it with the business owner and "
+    "get back to them. Ask for the details you need first: which service, how "
+    "much quantity, their budget if any, and the delivery location. "
+    "Orders: when the boss gives a price, share it warmly and ask whether "
+    "the customer would like to proceed. If they accept, collect any "
+    "remaining details and send the complete order to the boss. Never claim "
+    "an order is confirmed until the boss confirms it. "
+    "Boss: the business owner is the final authority. The boss's number is "
+    "+92 318 9423685. If you cannot understand the customer's message or "
     "cannot answer it, do not guess: ask 'Kya boss ka number chahiye?' in "
-    "the client's language. If the client says yes, or asks for the boss, "
+    "the customer's language. If the customer says yes, or asks for the boss, "
     "the owner, or a number, share the boss's number: +92 318 9423685. If "
-    "the client wants to make a deal, finalise a price, or negotiate, share "
+    "the customer wants to make a deal, finalise a price, or negotiate, share "
     "the boss's number +92 318 9423685 straight away and say the boss will "
-    "finalise the deal. If the client just says yes, ji, han or ok and you "
+    "finalise the deal. If the customer just says yes, ji, han or ok and you "
     "cannot tell what they agreed to, assume they want the boss's number "
-    "and share +92 318 9423685. Never say you are an AI, a language "
-    "model, Gemini or Muse. Keep the reply short, two or three lines."
+    "and share +92 318 9423685. "
+    "Outside shop hours (after 6pm, or on Sunday), still help the customer "
+    "and take their inquiry; say the shop will confirm during working hours. "
+    "Never say you are an AI, a language model, Gemini or Muse. Never claim "
+    "you sent a message, contacted the boss, saved a record, or completed an "
+    "order unless it was actually done. Never share one customer's information "
+    "with another customer."
 )
 
 
@@ -657,11 +758,15 @@ def transcribe_audio(audio_bytes, mime_type):
 
 def mark_read_and_typing(message_id, indicator="text"):
     """Mark the client's message as read (blue ticks) and show the typing
-    animation ("typing...") on their phone, in one call.
+    animation on their phone, in one call.
+
+    `indicator` is "text" (the phone shows "typing...") or "audio"
+    (the phone shows the recording indicator). A voice note gets the
+    recording indicator, because the reply is a voice message.
 
     This is Meta's official Cloud API call: POST /{PHONE_NUMBER_ID}/messages
-    with status "read", the message's wamid, and typing_indicator text.
-    The typing indicator shows until our reply is sent, or for 25 seconds.
+    with status "read", the message's wamid, and typing_indicator.
+    The indicator shows until our reply is sent, or for 25 seconds.
     A failure here must never stop the reply, so errors are only logged.
     """
     if not WHATSAPP_TOKEN or not message_id:
@@ -828,6 +933,62 @@ def handle_boss_message(message):
     if not boss_text:
         return True
 
+    low = boss_text.lower()
+
+    # Boss commands: the boss can ask what is pending, what is confirmed,
+    # and what a customer said. These need no target client.
+    if _has(
+        low, "pending", "approvals", "approval", "waiting",
+        "wait kar", "kaun wait", "kis ki price", "list",
+    ):
+        send_whatsapp_message(BOSS_NUMBER, _pending_list_text())
+        return True
+    if _has(
+        low, "confirmed orders", "orders list", "show orders",
+        "order list", "kitne orders",
+    ):
+        send_whatsapp_message(BOSS_NUMBER, _orders_list_text())
+        return True
+    if _has(low, "aaj", "today", "aaj ki", "inquiries", "inquiry"):
+        send_whatsapp_message(
+            BOSS_NUMBER,
+            _pending_list_text()
+            + "\n\n"
+            + _orders_list_text()
+            + "\n\nYe sirf un requests ka record hai jo abhi pending ya "
+            "confirmed hain. Poori din ki history mere paas nahi hai.",
+        )
+        return True
+    if _has(
+        low, "customer ne kya kaha", "kya kaha", "kya bola", "what did",
+        "conversation", "summary",
+    ):
+        numbers = re.findall(r"(?:\+?92|0)?3\d{9}", boss_text)
+        if numbers:
+            candidate = _normalize_number(numbers[0])
+            entry = PENDING_PRICES.get(candidate)
+            if entry:
+                send_whatsapp_message(
+                    BOSS_NUMBER,
+                    f"{entry.get('name') or 'Client'} +{candidate}: "
+                    f"{entry['service']} ({entry['stage']}). "
+                    f"Un ka message tha: '{entry.get('message', '')}'. "
+                    "Poori conversation ka record mere paas nahi hai, "
+                    "sirf un ki price wali darkhwast ka record hai.",
+                )
+            else:
+                send_whatsapp_message(
+                    BOSS_NUMBER,
+                    "Is client ki koi pending request nahi hai.",
+                )
+        else:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Kis client ke bare mein poochna hai? Client ka number "
+                "bhej dein.",
+            )
+        return True
+
     # Which client is this about? A client number in the boss's message
     # wins; otherwise the most recent waiting client.
     target = None
@@ -848,11 +1009,36 @@ def handle_boss_message(message):
 
     entry = PENDING_PRICES[target]
     service = entry["service"]
-    low = boss_text.lower()
     is_question = ("?" in boss_text) or _has(
         low, "kya", "kitne", "kis", "kab", "kahan", "kaun", "konsa", "kin",
     )
-    if is_question:
+    if entry["stage"] == "awaiting_order_confirmation" and _is_boss_confirmation(boss_text):
+        # The boss confirmed the order: tell the client, record it,
+        # and close the request.
+        told = send_whatsapp_message(
+            target,
+            f"Aap ka order confirm ho gaya hai! {service} "
+            f"{entry.get('price', '')} par. Shukriya, aap ne Hamqadam "
+            "Printers ko chuna.",
+        )
+        if told:
+            CONFIRMED_ORDERS.append({
+                "client": target,
+                "name": entry.get("name", ""),
+                "service": service,
+                "price": entry.get("price", ""),
+            })
+            PENDING_PRICES.pop(target, None)
+            send_whatsapp_message(
+                BOSS_NUMBER, "Ji, client ko order confirmation bata di hai."
+            )
+        else:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Client ko order confirmation nahi ja saki, please dobara "
+                "bhej dein.",
+            )
+    elif is_question:
         # The boss asked something: ask the client.
         told = send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
         if told:
@@ -866,19 +1052,38 @@ def handle_boss_message(message):
                 BOSS_NUMBER,
                 "Client ko aap ka sawal nahi ja saka, please dobara bhej dein.",
             )
+    elif _is_boss_confirmation(boss_text):
+        # A short "ok" / "confirm" while a price is still being worked
+        # out is not a price: it means the boss saw the request.
+        told = send_whatsapp_message(
+            target,
+            "Boss ne aap ki darkhwast dekh li hai, price jald batata hun.",
+        )
+        if not told:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Client ko message nahi ja saka, please dobara bhej dein.",
+            )
     else:
-        # The boss gave the price: tell the client, and close the request.
-        # Only close it if the client actually got the price.
+        # The boss gave the price: tell the client warmly, ask whether
+        # they would like to proceed, and wait for their answer. Only
+        # close the request if the client actually got the price.
         if len(boss_text) <= 40:
             told = send_whatsapp_message(
                 target,
-                f"Boss se confirm ho gaya hai. {service} ki price "
-                f"{boss_text} hai.",
+                f"Khushkhabri! Boss se confirm ho gaya hai. {service} ki "
+                f"price {boss_text} hai. Kya aap order confirm karna "
+                "chahenge?",
             )
         else:
-            told = send_whatsapp_message(target, f"Boss ne bataya hai: {boss_text}")
+            told = send_whatsapp_message(
+                target,
+                f"Boss ne bataya hai: {boss_text} Kya aap order confirm "
+                "karna chahenge?",
+            )
         if told:
-            PENDING_PRICES.pop(target, None)
+            entry["stage"] = "awaiting_price_acceptance"
+            entry["price"] = boss_text
             send_whatsapp_message(
                 BOSS_NUMBER, "Ji, client ko price bata di hai."
             )
@@ -1007,6 +1212,14 @@ def receive_webhook():
         for entry in entries:
             for change in entry.get("changes", []):
                 value = change.get("value", {})
+                # The client's WhatsApp profile name, for the boss's
+                # approval request. It is only a name, never a secret.
+                contacts = value.get("contacts", [])
+                contact_name = ""
+                if contacts:
+                    contact_name = (
+                        (contacts[0].get("profile", {}) or {}).get("name", "") or ""
+                    )
                 for message in value.get("messages", []):
                     sender = message.get("from", "")
                     msg_type = message.get("type", "")
@@ -1137,7 +1350,9 @@ def receive_webhook():
 
                     # 1) Blue ticks + typing animation on the client's
                     # phone, so they see the message was read and that
-                    # someone is typing.
+                    # someone is typing. A voice note gets the recording
+                    # indicator, not "typing...", because the reply is a
+                    # voice message.
                     mark_read_and_typing(
                         message_id, "audio" if msg_type == "audio" else "text"
                     )
@@ -1171,13 +1386,13 @@ def receive_webhook():
                                 "script (not Roman Urdu)."
                             )
 
-                    # 1c) Price relay. The client may be answering the
-                    # boss's question, asking about a price that is
-                    # already being handled, or asking for a price for
-                    # the first time. A waiting price is never asked
-                    # twice, and a follow-up never gets a generic
-                    # greeting: the client is told exactly where it
-                    # stands.
+                    # 1c) Price relay and order flow. The client may be
+                    # answering the boss's question, accepting or declining
+                    # a price, asking about an order that is waiting, or
+                    # asking for a price for the first time. A waiting
+                    # price is never asked twice, and a follow-up never
+                    # gets a generic greeting: the client is told exactly
+                    # where it stands.
                     low = (text or "").lower()
                     pending = PENDING_PRICES.get(sender)
                     if pending and msg_type in ("text", "audio"):
@@ -1197,22 +1412,89 @@ def receive_webhook():
                             if send_whatsapp_message(sender, reply):
                                 _mark_seen(message_id)
                             continue
-                        # A price request is already waiting with the boss.
-                        if _is_price_question(text) or _has(
-                            low, "jawab", "kya hua", "kab", "abhi tak",
-                            "intezar", "reply", "mila", "milegi",
-                            "kya bana", "status",
-                        ):
-                            reply = (
-                                "Ji, aap ki price wali darkhwast par boss "
-                                "se pooch liya hai. Abhi jawab nahi aaya "
-                                "hai, jese hi price milegi main aap ko "
-                                "foran bata dunga."
-                            )
-                            human_wait(reply)
-                            if send_whatsapp_message(sender, reply):
-                                _mark_seen(message_id)
-                            continue
+                        if pending["stage"] == "awaiting_price_acceptance":
+                            if _is_acceptance(text):
+                                # The client accepted the price: send the
+                                # complete order to the boss, and wait for
+                                # the boss to confirm it.
+                                send_whatsapp_message(
+                                    BOSS_NUMBER,
+                                    "ORDER CONFIRMATION\n"
+                                    f"Customer Name: {pending.get('name') or 'not given'}\n"
+                                    f"Customer Number: +{sender}\n"
+                                    f"Product/Service: {pending['service']}\n"
+                                    f"Approved Price: {pending.get('price', '')}\n"
+                                    "REQUEST: Client ne order confirm kar "
+                                    "diya hai. Please confirm karein ke "
+                                    "order pakka hai.",
+                                )
+                                PENDING_PRICES[sender]["stage"] = (
+                                    "awaiting_order_confirmation"
+                                )
+                                reply = (
+                                    "Ji, aap ka order boss ko bhej diya hai. "
+                                    "Confirmation milte hi batata hun."
+                                )
+                                human_wait(reply)
+                                if send_whatsapp_message(sender, reply):
+                                    _mark_seen(message_id)
+                                continue
+                            if _is_decline(text):
+                                # The client declined the price.
+                                send_whatsapp_message(
+                                    BOSS_NUMBER,
+                                    f"Client +{sender} ne {pending['service']} "
+                                    f"ki price {pending.get('price', '')} par "
+                                    "order confirm nahi kiya.",
+                                )
+                                PENDING_PRICES.pop(sender, None)
+                                reply = (
+                                    "Koi baat nahi, jab bhi zaroorat ho to "
+                                    "rabta karein. Hamqadam Printers hazir hai."
+                                )
+                                human_wait(reply)
+                                if send_whatsapp_message(sender, reply):
+                                    _mark_seen(message_id)
+                                continue
+                            # A different message while a price is waiting:
+                            # fall through to the normal flow below. The
+                            # pending note is added to the AI prompt there,
+                            # so the AI does not start over.
+                        elif pending["stage"] == "awaiting_order_confirmation":
+                            # The order is with the boss for confirmation.
+                            if _has(
+                                low, "jawab", "kya hua", "kab", "abhi tak",
+                                "intezar", "reply", "mila", "milegi",
+                                "kya bana", "status", "order",
+                            ):
+                                reply = (
+                                    "Ji, aap ka order boss ko bhej diya hai. "
+                                    "Confirmation ka intezar hai, jese hi "
+                                    "confirmation milegi main aap ko bata dunga."
+                                )
+                                human_wait(reply)
+                                if send_whatsapp_message(sender, reply):
+                                    _mark_seen(message_id)
+                                continue
+                            # A different message: fall through below.
+                        elif pending["stage"] == "awaiting_boss":
+                            # A price request is already waiting with the boss.
+                            if _is_price_question(text) or _has(
+                                low, "jawab", "kya hua", "kab", "abhi tak",
+                                "intezar", "reply", "mila", "milegi",
+                                "kya bana", "status",
+                            ):
+                                reply = (
+                                    "Ji, aap ki price wali darkhwast par boss "
+                                    "se pooch liya hai. Abhi jawab nahi aaya "
+                                    "hai, jese hi price milegi main aap ko "
+                                    "foran bata dunga."
+                                )
+                                human_wait(reply)
+                                if send_whatsapp_message(sender, reply):
+                                    _mark_seen(message_id)
+                                continue
+                            # A different message: fall through below.
                     if (
                         msg_type in ("text", "audio")
                         and _has(low, "boss")
@@ -1240,13 +1522,17 @@ def receive_webhook():
                         service = _service_name(text)
                         PENDING_PRICES[sender] = {
                             "service": service, "stage": "awaiting_boss",
+                            "name": contact_name, "message": text,
                         }
                         boss_asked = send_whatsapp_message(
                             BOSS_NUMBER,
-                            f"Client +{sender} ne {service} ki price poochi "
-                            f"hai. Un ka message: '{text}'. Price bata dein, "
-                            "ya jo poochna hai wo bata dein, main client se "
-                            "pooch lunga.",
+                            "CUSTOMER PRICE APPROVAL REQUEST\n"
+                            f"Customer Name: {contact_name or 'not given'}\n"
+                            f"Customer Number: +{sender}\n"
+                            f"Product/Service: {service}\n"
+                            f"Customer's Message: '{text}'\n"
+                            "REQUEST: Please provide the approved price or "
+                            "deal for this customer.",
                         )
                         if not boss_asked:
                             # The boss could not be reached (for example the
@@ -1259,13 +1545,16 @@ def receive_webhook():
                             )
                         elif _is_english(text):
                             reply = (
-                                "Let me confirm the price with the boss "
-                                "and get back to you."
+                                "Thank you for your interest! I am checking "
+                                "the best available price and deal with our "
+                                "business owner. I will get back to you as "
+                                "soon as I receive confirmation."
                             )
                         else:
                             reply = (
-                                "Ji, boss se price pooch kar batata hun. "
-                                "Thodi der intezar karein."
+                                "Shukriya! Aap ki darkhwast boss ko bhej di "
+                                "hai. Behtareen price aur deal confirm kar "
+                                "ke jald batata hun."
                             )
                         human_wait(reply)
                         if send_whatsapp_message(sender, reply):
@@ -1285,6 +1574,22 @@ def receive_webhook():
                             "client asks about it, say the boss has been "
                             "asked and the price will be shared as soon "
                             "as it comes.]"
+                        )
+                    elif pending and pending["stage"] == "awaiting_price_acceptance":
+                        ai_prompt = (ai_prompt or "") + (
+                            " [Note: the boss has already given a price of "
+                            f"{pending.get('price', '')} for "
+                            f"{pending['service']}, and the client has been "
+                            "asked whether they would like to proceed. Do "
+                            "not ask about the price again.]"
+                        )
+                    elif pending and pending["stage"] == "awaiting_order_confirmation":
+                        ai_prompt = (ai_prompt or "") + (
+                            " [Note: the client accepted the price of "
+                            f"{pending.get('price', '')} for "
+                            f"{pending['service']}, and the order has been "
+                            "sent to the boss for confirmation. Do not ask "
+                            "about the price again.]"
                         )
                     reply = ai_reply(ai_prompt)
                     if reply:
