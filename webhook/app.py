@@ -208,6 +208,22 @@ def _is_price_question(text):
         "pais", "rate", "cost", "kimat", "qeemat", "qimat", "kharc",
         "lagega", "lagay", "amount", "total", "bill", "daam", "mol",
     )
+def _looks_like_price(text):
+    """True if the boss's message looks like a price, not a question.
+
+    A price is a short message that contains a number (5000, Rs 5000,
+    5 hazar), or a price word. Anything longer, or without a number,
+    is a message to answer, not a price to forward. This stops the
+    agent treating the boss's questions and comments as prices and
+    telling the boss the same canned line again and again.
+    """
+    text = (text or "").strip()
+    if not text or len(text) > 40:
+        return False
+    low = text.lower()
+    if any(ch.isdigit() for ch in text):
+        return True
+    return _has(low, "rs", "rupay", "rupees", "hazar", "thousand", "free", "muft")
 
 
 def _is_acceptance(text):
@@ -528,6 +544,30 @@ AI_SYSTEM_PROMPT = (
     "order unless it was actually done. Never share one customer's information "
     "with another customer."
 )
+# The boss (business owner) talks to the same assistant, but as the
+# owner, not a customer. The boss's messages are answered by the AI
+# with the live pending requests as context, so the boss gets a real,
+# varied reply instead of the same canned line every time. The AI
+# never invents a price or confirms an order on its own: prices and
+# order confirmations are handled by the code, and the AI only talks.
+BOSS_AI_SYSTEM_PROMPT = (
+    "You are Syed Abdur Rahman, the virtual assistant of Hamqadam Printers "
+    "& e Stamp Vendor, Mardan, Pakistan. You are now talking to the "
+    "business owner (the boss), not a customer. Be respectful, brief and "
+    "to the point, like a capable assistant reporting to the owner. "
+    "Reply in the boss's own language: if the boss writes in Urdu script, "
+    "reply in natural Pakistani Urdu; if in Roman Urdu, reply in Roman "
+    "Urdu; if in English, reply in professional English. Never use Hindi. "
+    "You are given the boss's message and a summary of the pending price "
+    "requests and confirmed orders. Answer the boss's actual question, "
+    "using that summary. Never repeat the same generic line. If the boss "
+    "asks about a client, use the summary to answer with that client's "
+    "name, service and stage. If the information is not in the summary, "
+    "say so honestly instead of inventing it. Never invent a price, a "
+    "client, or an order. Never claim you sent a message or told a client "
+    "something unless the summary says it was done. Keep the reply short, "
+    "two or three lines."
+)
 
 
 def ai_reply(text):
@@ -564,6 +604,49 @@ def ai_reply(text):
         return reply or None
     except Exception as error:  # noqa: BLE001 - any AI failure falls back
         print("AI reply failed:", error, flush=True)
+    return None
+
+
+def ai_boss_reply(boss_text, context):
+    """Ask the AI for a reply to the boss. Returns the reply, or None.
+
+    The boss's message and a summary of the pending requests and
+    confirmed orders are given as context, so the reply answers the
+    boss's actual question instead of repeating one canned line.
+    None means the AI was unavailable; the caller then uses a short
+    honest fallback instead.
+    """
+    if not GEMINI_API_KEY or not (boss_text or "").strip():
+        return None
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        )
+        payload = {
+            "system_instruction": {"parts": [{"text": BOSS_AI_SYSTEM_PROMPT}]},
+            "contents": [{"parts": [{"text": (
+                f"Boss ka message: {boss_text}\n\n"
+                f"Pending aur confirmed ka record:\n{context}"
+            )}]}],
+            "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
+        }
+        response = requests.post(url, json=payload, timeout=10)
+        print("AI boss reply status:", response.status_code, flush=True)
+        if response.status_code != 200:
+            print("AI boss error:", response.text[:200], flush=True)
+            return None
+        data = response.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        if not parts:
+            return None
+        reply = (parts[0].get("text") or "").strip()
+        return reply or None
+    except Exception as error:  # noqa: BLE001 - any AI failure falls back
+        print("AI boss reply failed:", error, flush=True)
         return None
 
 
@@ -1052,35 +1135,16 @@ def handle_boss_message(message):
                 BOSS_NUMBER,
                 "Client ko aap ka sawal nahi ja saka, please dobara bhej dein.",
             )
-    elif _is_boss_confirmation(boss_text):
-        # A short "ok" / "confirm" while a price is still being worked
-        # out is not a price: it means the boss saw the request.
-        told = send_whatsapp_message(
-            target,
-            "Boss ne aap ki darkhwast dekh li hai, price jald batata hun.",
-        )
-        if not told:
-            send_whatsapp_message(
-                BOSS_NUMBER,
-                "Client ko message nahi ja saka, please dobara bhej dein.",
-            )
-    else:
+    elif entry["stage"] == "awaiting_boss" and _looks_like_price(boss_text):
         # The boss gave the price: tell the client warmly, ask whether
         # they would like to proceed, and wait for their answer. Only
-        # close the request if the client actually got the price.
-        if len(boss_text) <= 40:
-            told = send_whatsapp_message(
-                target,
-                f"Khushkhabri! Boss se confirm ho gaya hai. {service} ki "
-                f"price {boss_text} hai. Kya aap order confirm karna "
-                "chahenge?",
-            )
-        else:
-            told = send_whatsapp_message(
-                target,
-                f"Boss ne bataya hai: {boss_text} Kya aap order confirm "
-                "karna chahenge?",
-            )
+        # move the request forward if the client actually got the price.
+        told = send_whatsapp_message(
+            target,
+            f"Khushkhabri! Boss se confirm ho gaya hai. {service} ki "
+            f"price {boss_text} hai. Kya aap order confirm karna "
+            "chahenge?",
+        )
         if told:
             entry["stage"] = "awaiting_price_acceptance"
             entry["price"] = boss_text
@@ -1092,6 +1156,29 @@ def handle_boss_message(message):
                 BOSS_NUMBER,
                 "Client ko price nahi ja saki, please dobara bhej dein.",
             )
+    else:
+        # Anything else the boss says - a comment, an acknowledgement,
+        # a question in other words - is answered by the AI with the
+        # live record as context, so the boss gets a real reply about
+        # the actual client and stage, not the same canned line. A
+        # short "ok" while a price is still being worked out also tells
+        # the client the boss saw the request.
+        if _is_boss_confirmation(boss_text) and entry["stage"] in (
+            "awaiting_boss", "awaiting_client",
+        ):
+            send_whatsapp_message(
+                target,
+                "Boss ne aap ki darkhwast dekh li hai, price jald batata hun.",
+            )
+        context = _pending_list_text() + "\n\n" + _orders_list_text()
+        reply = ai_boss_reply(boss_text, context)
+        if not reply:
+            reply = (
+                "Ji boss, aap ka message mil gaya hai. "
+                f"{entry.get('name') or 'Client'} +{target} ({service}) "
+                f"ki request {entry['stage']} stage par hai."
+            )
+        send_whatsapp_message(BOSS_NUMBER, reply)
     return True
 
 
