@@ -57,12 +57,26 @@ def _has(text, *words):
     return any(w in text for w in words)
 
 
+def _is_greeting(text):
+    """True only if the client greeted in this message (Salam, AoA, hello).
+
+    The greeting is answered once, in that message only. Every other
+    message is answered directly, with no greeting at all - repeating
+    "Walaikum Assalam" in every reply sounds like a machine, not a person.
+    """
+    return _has(
+        text, "salam", "assalam", "aoa", "a.o.a", "adab",
+        "hello", "hi ", "hey", "salaam",
+    )
+
+
 def generate_reply(text):
     """Write the agent's reply for one client message.
 
     `text` is the client's message, in lower case. The reply is in Urdu,
     unless the client clearly wrote in English - then it is in simple English.
-    One question at a time, never a long list.
+    One question at a time, never a long list. "Walaikum Assalam" is used
+    only when the client greeted in this very message, never otherwise.
     """
     text = (text or "").strip().lower()
     # English only if the client wrote in English: no Roman-Urdu words
@@ -76,30 +90,40 @@ def generate_reply(text):
         "how much", "hello", "hi ",
     )
 
-    # Greeting first: the client wrote first, so we answer Walaikum Assalam.
-    greet = "Walaikum Assalam, " if not english else "Walaikum Assalam, "
+    # Greet only if the client greeted in this message.
+    greet = "Walaikum Assalam, " if _is_greeting(text) else ""
 
     if english:
         if _has(text, "price", "how much", "charges", "fee"):
             return (
-                "Walaikum Assalam, the price depends on the work. "
+                greet + "the price depends on the work. "
                 "Please tell me which service you need, and I will tell you the right price."
             )
         if _has(text, "where", "address", "location"):
             return (
-                "Walaikum Assalam, our shop is Hamqadam Printers, Shop No. 4, "
+                greet + "our shop is Hamqadam Printers, Shop No. 4, "
                 "near Secretariat Gate, Kacheri Road, Mardan. "
                 "We are open 9am to 6pm, Monday to Saturday. Sunday is closed."
             )
         if _has(text, "timing", "open", "close"):
             return (
-                "Walaikum Assalam, our shop is open 9am to 6pm, Monday to Saturday. "
+                greet + "our shop is open 9am to 6pm, Monday to Saturday. "
                 "Sunday is closed."
             )
+        if _has(text, "thank"):
+            return "You are welcome. Please tell me if you need anything else."
         return (
-            "Walaikum Assalam, welcome to Hamqadam Printers & e Stamp Vendor. "
+            greet + "welcome to Hamqadam Printers & e Stamp Vendor. "
             "How can I help you? Please tell me which service you need."
         )
+
+    # Short polite answers that need no greeting and no service question.
+    if _has(text, "shukriya", "shukran", "thanks", "thank you", "mehrbani"):
+        return "Koi baat nahi, khushi hui. Aur koi kaam ho to bataiye ga."
+    if text.strip() in ("ok", "okay", "theek hai", "theek he", "acha", "acha ji", "ji", "han", "haan", "yes"):
+        return "Ji theek hai. Bataiye, aur kya karna hai?"
+    if _has(text, "allah hafiz", "khuda hafiz", "bye", "alvida"):
+        return "Allah Hafiz, phir rabta karein. Hamqadam Printers hazir hai."
 
     # --- Pure Urdu replies, one service at a time ---
     if _has(text, "stamp", "e stamp", "e-stamp", "deed"):
@@ -373,7 +397,7 @@ def receive_webhook():
                         continue
                     if msg_type == "audio":
                         reply = (
-                            "Walaikum Assalam, aap ka voice message mil gaya hai. "
+                            "Aap ka voice message mil gaya hai. "
                             "Bataiye, kis kaam ke liye rabta kiya hai?"
                         )
                     else:
