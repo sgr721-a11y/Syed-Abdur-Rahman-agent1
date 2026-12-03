@@ -1145,7 +1145,6 @@ def receive_webhook():
                     # 1b) Voice note: listen to it first, so the reply
                     # answers what the client actually said.
                     transcript = None
-              
                     if msg_type == "audio":
                         if audio_media_id:
                             audio_bytes = download_whatsapp_media(audio_media_id)
