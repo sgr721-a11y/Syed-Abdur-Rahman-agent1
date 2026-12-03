@@ -26,9 +26,10 @@ Voice messages:
   so the reply answers their actual question, not just "got your voice
   message". Then we answer with a real voice message in Urdu: Gemini's
   own Urdu voice speaks the reply, in Urdu script, and we send it as
-  an audio message. If Gemini's voice is not available, Google's Urdu
-  voice is used instead. If any voice step fails, we send the same
-  reply as text instead, so the client always gets an answer.
+  an audio message. Only Gemini's voice is used, and only the male
+  voice (Charon). No other voice, never a female voice. If Gemini's
+  voice is not available, the same reply goes as text instead, so the
+  client always gets an answer.
 """
 
 import base64
@@ -42,7 +43,6 @@ import time
 
 import requests
 from flask import Flask, jsonify, request
-from gtts import gTTS
 
 app = Flask(__name__)
 
@@ -68,6 +68,23 @@ BOSS_DISPLAY = "+92 318 9423685"
 # If it is forgotten, the agent asks the boss which client it is about.
 PENDING_PRICES = {}
 
+# Messages already answered, by their WhatsApp message id. Meta sends
+# the same message again if our reply is slow, and without this the
+# client would get the same reply two or three times. An id is recorded
+# only after the reply for it has been sent, so a retry after a failed
+# send still gets an answer. Entries older than an hour are dropped.
+SEEN_MESSAGES = {}
+
+
+def _mark_seen(message_id):
+    """Record that a message has been answered, so a Meta retry does not answer it again."""
+    if not message_id:
+        return
+    now = time.time()
+    for old_id in [mid for mid, when in SEEN_MESSAGES.items() if now - when > 3600]:
+        SEEN_MESSAGES.pop(old_id, None)
+    SEEN_MESSAGES[message_id] = now
+
 SHOP_ADDRESS = (
     "Hamqadam Printers, Shop No. 4, Secretariat Gate ke paas, "
     "Kacheri Road, Mardan"
@@ -91,12 +108,34 @@ def _is_greeting(text):
     message is answered directly, with no greeting at all - repeating
     "Walaikum Assalam" in every reply sounds like a machine, not a person.
     """
+    text = (text or "").lower()
     # "hi" must be a whole word: the substring check would wrongly match
     # inside Roman Urdu words like "nahi".
     return _has(
         text, "salam", "assalam", "aoa", "a.o.a", "adab",
         "hello", "hey", "salaam",
     ) or "hi" in text.split()
+
+
+def _strip_unwanted_greeting(reply, client_text):
+    """Remove a greeting the AI added when the client did not greet.
+
+    The AI is told to greet only when the client greeted, but it
+    sometimes greets anyway. The client then gets a generic greeting
+    instead of an answer, which looks unprofessional.
+    """
+    if _is_greeting(client_text or ""):
+        return reply
+    text = (reply or "").strip()
+    for greeting in (
+        "Walaikum Assalam,", "Walaikum Assalam", "Wa Alaikum Assalam,",
+        "Assalam-o-Alaikum,", "Assalam-o-Alaikum", "Walaikum Salam,",
+        "وعلیکم السلام", "السلام علیکم",
+    ):
+        if text.lower().startswith(greeting.lower()):
+            text = text[len(greeting):].strip()
+            break
+    return text
 
 
 def _is_english(text):
@@ -150,10 +189,16 @@ def _service_name(text):
 
 
 def _is_price_question(text):
-    """True if the client is asking for a price."""
+    """True if the client is asking for a price.
+
+    Clients ask in many ways: "price kya hai", "kitna lagega", "kharcha
+    kitna hai", "kitni fee hai", "total kitna hoga". All of those must
+    reach the boss, so the word list is deliberately wide.
+    """
     return _has(
-        (text or "").lower(), "price", "fee", "charges", "kitne",
-        "paisa", "rate", "cost", "kimat", "qeemat", "qimat",
+        (text or "").lower(), "price", "fee", "charges", "kitn",
+        "pais", "rate", "cost", "kimat", "qeemat", "qimat", "kharc",
+        "lagega", "lagay", "amount", "total", "bill", "daam", "mol",
     )
 
 
@@ -329,8 +374,8 @@ def generate_reply(text):
     # Fallback: the message was not understood, so do not guess. Ask if
     # the client wants the boss's number.
     return (
-        greet + "maaf kijiye, main aap ki baat samajh nahi paya. "
-        "Kya boss ka number chahiye? Agar haan to bata dein."
+        greet + "maaf kijiye, main aap ki baat theek se samajh nahi paya. "
+        "Kya boss ka number chahiye? Agar haan to bata dein, boss aap ki madad kar denge."
     )
 
 
@@ -355,10 +400,16 @@ AI_SYSTEM_PROMPT = (
     "document editing, scanning, professional translation for abroad, "
     "notarisation and oath commissioner attestation. "
     "Rules: reply in pure, polite Urdu like a warm human shopkeeper, short "
-    "sentences, one question at a time. Reply in simple English only if the "
-    "client wrote in English. Say Walaikum Assalam ONLY if the client "
-    "greeted in this message (Salam, Assalam-o-Alaikum, hello); never say "
-    "it in any other message. Never invent a price, fee, date or processing "
+    "sentences, one question at a time. Be professional, warm and "
+    "attractive to talk to: courteous, respectful and genuinely helpful, "
+    "like the best shopkeeper in town. Make the client feel welcome and "
+    "valued. Use graceful, polished Urdu. Never repeat the same generic "
+    "line. If the client is waiting for something, tell them exactly what "
+    "is happening instead of starting over with a greeting. Reply in "
+    "simple English only if the client wrote in English. Say Walaikum "
+    "Assalam ONLY if the client greeted in this message (Salam, "
+    "Assalam-o-Alaikum, hello); never say it in any other message. Never "
+    "invent a price, fee, date or processing "
     "time: price depends on the service, so ask which service and what "
     "details, then say the shop will confirm the price. Never promise a "
     "result the shop cannot give. If you are unsure, say the shop will "
@@ -396,7 +447,7 @@ def ai_reply(text):
             "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
         }
-        response = requests.post(url, json=payload, timeout=20)
+        response = requests.post(url, json=payload, timeout=10)
         print("AI reply status:", response.status_code, flush=True)
         if response.status_code != 200:
             print("AI error:", response.text[:200], flush=True)
@@ -419,17 +470,17 @@ def ai_reply(text):
 # Urdu voice reply - a real Urdu voice speaks the reply, sent as audio.
 # Any failure returns None and the caller sends the same reply as text.
 #
-# First choice is Gemini's own Urdu voice (gemini-2.5-flash-preview-tts),
-# the accurate one the owner asked for. Gemini returns raw PCM audio
-# (24 kHz, 16-bit, mono), which is converted to MP3 with lameenc, a tiny
-# encoder (about 500 KB). The 70 MB ffmpeg converter does not fit on the
-# free server (50 MB limit), which is why Gemini's voice was not used at
-# first. If Gemini's voice is not available, Google's Urdu voice (gTTS)
-# is used instead: no key, plain HTTPS, returns an MP3 directly. The
-# Microsoft voice (edge-tts) was tried before both and is not used: its
-# server refuses connections from this server (403). The reply text for
-# voice messages is written in Urdu script, so the voice reads it
-# correctly. The words are still written by the AI above.
+# ONLY Gemini's own Urdu voice is used (gemini-2.5-flash-preview-tts,
+# voice Charon, a deep male voice, like the shopkeeper). No other voice,
+# never a female voice. Gemini returns raw PCM audio (24 kHz, 16-bit,
+# mono), which is converted to MP3 with lameenc, a tiny encoder (about
+# 500 KB). The 70 MB ffmpeg converter does not fit on the free server
+# (50 MB limit), which is why Gemini's voice was not used at first.
+# The Google voice (gTTS) and the Microsoft voice (edge-tts) were both
+# tried before and are NOT used: gTTS sounds like a female voice, and
+# Microsoft's server refuses connections from this server (403). The
+# reply text for voice messages is written in Urdu script, so the voice
+# reads it correctly. The words are still written by the AI above.
 # ---------------------------------------------------------------------------
 
 GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
@@ -455,7 +506,7 @@ def generate_gemini_voice(text, tmpdir):
         )
         payload = {
             "contents": [{"parts": [{"text": (
-                "نرم اور مہذب لہجے میں بولیں: " + text
+                "مردانہ، گہری اور مہذب آواز میں بولیں: " + text
             )}]}],
             "generationConfig": {
                 "responseModalities": ["AUDIO"],
@@ -464,7 +515,7 @@ def generate_gemini_voice(text, tmpdir):
                 }}},
             },
         }
-        response = requests.post(url, json=payload, timeout=25)
+        response = requests.post(url, json=payload, timeout=10)
         print("Gemini TTS status:", response.status_code, flush=True)
         if response.status_code != 200:
             print("Gemini TTS error:", response.text[:200], flush=True)
@@ -497,21 +548,20 @@ def generate_gemini_voice(text, tmpdir):
 
 
 def generate_urdu_voice(text):
-    """Speak `text` (Urdu script) with a free Urdu voice.
+    """Speak `text` (Urdu script) with Gemini's own Urdu voice only.
 
-    First Gemini's own Urdu voice, then Google's Urdu voice if Gemini's
-    is not available. Returns (mp3_path, tmpdir), or (None, None) on any
-    failure. The caller deletes the temp folder afterwards.
+    Only Gemini's male voice (Charon) is ever used. No other voice,
+    never a female voice. If Gemini's voice is not available, this
+    returns (None, None) and the caller sends the same reply as text
+    instead. Returns (mp3_path, tmpdir). The caller deletes the temp
+    folder afterwards.
     """
     if not (text or "").strip():
         return None, None
     tmpdir = tempfile.mkdtemp(prefix="hamqadam-voice-")
     try:
         mp3_path = generate_gemini_voice(text, tmpdir)
-        if not mp3_path:
-            mp3_path = os.path.join(tmpdir, "reply.mp3")
-            gTTS(text, lang="ur").save(mp3_path)
-        if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
+        if not mp3_path or not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
             shutil.rmtree(tmpdir, ignore_errors=True)
             return None, None
         print("Voice ready:", mp3_path, os.path.getsize(mp3_path), "bytes", flush=True)
@@ -586,7 +636,7 @@ def transcribe_audio(audio_bytes, mime_type):
             }],
             "generationConfig": {"maxOutputTokens": 300, "temperature": 0.0},
         }
-        response = requests.post(url, json=payload, timeout=25)
+        response = requests.post(url, json=payload, timeout=10)
         print("Transcribe status:", response.status_code, flush=True)
         if response.status_code != 200:
             print("Transcribe error:", response.text[:200], flush=True)
@@ -638,12 +688,15 @@ def mark_read_and_typing(message_id):
 
 def human_wait(reply):
     """Wait a short, human-like time before sending, so the reply does not
-    arrive instantly like a machine. About 2 to 5 seconds, a little longer
-    for longer replies, with a small random variation. Always well inside
-    Meta's 25-second typing window.
+    arrive instantly like a machine. About 1.5 to 3 seconds, a little
+    longer for longer replies, with a small random variation. Always well
+    inside Meta's 25-second typing window, and short enough that the
+    whole reply stays inside the server's 10-second limit: a long wait
+    was one reason Meta sent the same message again and the client got
+    the same reply two or three times.
     """
-    delay = 2 + min(len(reply or "") / 40.0, 3.0) + random.uniform(0, 1.0)
-    delay = min(delay, 5.5)
+    delay = 1.5 + min(len(reply or "") / 50.0, 1.0) + random.uniform(0, 0.5)
+    delay = min(delay, 3.0)
     print(f"Human wait: {delay:.1f}s", flush=True)
     time.sleep(delay)
 
@@ -801,26 +854,39 @@ def handle_boss_message(message):
     )
     if is_question:
         # The boss asked something: ask the client.
-        send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
-        entry["stage"] = "awaiting_client"
-        send_whatsapp_message(
-            BOSS_NUMBER,
-            "Ji, client se pooch liya hai. Jawab aate hi aap ko bhej dunga.",
-        )
+        told = send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
+        if told:
+            entry["stage"] = "awaiting_client"
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Ji, client se pooch liya hai. Jawab aate hi aap ko bhej dunga.",
+            )
+        else:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Client ko aap ka sawal nahi ja saka, please dobara bhej dein.",
+            )
     else:
         # The boss gave the price: tell the client, and close the request.
+        # Only close it if the client actually got the price.
         if len(boss_text) <= 40:
-            send_whatsapp_message(
+            told = send_whatsapp_message(
                 target,
                 f"Boss se confirm ho gaya hai. {service} ki price "
                 f"{boss_text} hai.",
             )
         else:
-            send_whatsapp_message(target, f"Boss ne bataya hai: {boss_text}")
-        PENDING_PRICES.pop(target, None)
-        send_whatsapp_message(
-            BOSS_NUMBER, "Ji, client ko price bata di hai."
-        )
+            told = send_whatsapp_message(target, f"Boss ne bataya hai: {boss_text}")
+        if told:
+            PENDING_PRICES.pop(target, None)
+            send_whatsapp_message(
+                BOSS_NUMBER, "Ji, client ko price bata di hai."
+            )
+        else:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Client ko price nahi ja saki, please dobara bhej dein.",
+            )
     return True
 
 
@@ -947,10 +1013,16 @@ def receive_webhook():
                     message_id = message.get("id", "")
                     if not sender:
                         continue
+                    # Meta sends the same message again when our reply
+                    # is slow. Answer each message id only once, or the
+                    # client gets the same reply two or three times.
+                    if message_id and message_id in SEEN_MESSAGES:
+                        continue
                     # A message from the boss is not a client message:
                     # it is a price or a question for a waiting client.
                     if _normalize_number(sender) == BOSS_NUMBER:
                         handle_boss_message(message)
+                        _mark_seen(message_id)
                         continue
                     if msg_type == "reaction":
                         # A reaction (emoji on a message) needs no reply.
@@ -1097,24 +1169,70 @@ def receive_webhook():
                                 "script (not Roman Urdu)."
                             )
 
-                    # 1c) Price relay. If the client is answering the
-                    # boss's question, forward the answer to the boss.
-                    # If the client is asking for a price, ask the boss.
+                    # 1c) Price relay. The client may be answering the
+                    # boss's question, asking about a price that is
+                    # already being handled, or asking for a price for
+                    # the first time. A waiting price is never asked
+                    # twice, and a follow-up never gets a generic
+                    # greeting: the client is told exactly where it
+                    # stands.
+                    low = (text or "").lower()
+                    pending = PENDING_PRICES.get(sender)
+                    if pending and msg_type in ("text", "audio"):
+                        if pending["stage"] == "awaiting_client":
+                            # The client is answering the boss's question:
+                            # send the answer to the boss.
+                            send_whatsapp_message(
+                                BOSS_NUMBER,
+                                f"Client +{sender} ne jawab diya: '{text}'",
+                            )
+                            PENDING_PRICES[sender]["stage"] = "awaiting_boss"
+                            reply = (
+                                "Ji, boss ko aap ka jawab bhej diya hai. "
+                                "Price milte hi batata hun."
+                            )
+                            human_wait(reply)
+                            if send_whatsapp_message(sender, reply):
+                                _mark_seen(message_id)
+                            continue
+                        # A price request is already waiting with the boss.
+                        if _is_price_question(text) or _has(
+                            low, "jawab", "kya hua", "kab", "abhi tak",
+                            "intezar", "reply", "mila", "milegi",
+                            "kya bana", "status",
+                        ):
+                            reply = (
+                                "Ji, aap ki price wali darkhwast par boss "
+                                "se pooch liya hai. Abhi jawab nahi aaya "
+                                "hai, jese hi price milegi main aap ko "
+                                "foran bata dunga."
+                            )
+                            human_wait(reply)
+                            if send_whatsapp_message(sender, reply):
+                                _mark_seen(message_id)
+                            continue
                     if (
-                        sender in PENDING_PRICES
-                        and PENDING_PRICES[sender]["stage"] == "awaiting_client"
+                        msg_type in ("text", "audio")
+                        and _has(low, "boss")
+                        and _has(low, "jawab", "kya hua", "kab", "mila", "milegi", "kya bana", "abhi tak")
                     ):
+                        # The client asks what the boss said, but no
+                        # request is on record (for example the server
+                        # restarted). Do not invent an answer: ask the
+                        # boss again.
                         send_whatsapp_message(
                             BOSS_NUMBER,
-                            f"Client +{sender} ne jawab diya: '{text}'",
+                            f"Client +{sender} ne poocha hai ke boss se kya "
+                            "jawab mila. Un ki price wali darkhwast ka "
+                            "record mere paas nahi hai, please price bata dein.",
                         )
-                        PENDING_PRICES[sender]["stage"] = "awaiting_boss"
                         reply = (
-                            "Ji, boss ko aap ka jawab bhej diya hai. "
-                            "Price milte hi batata hun."
+                            "Ji, main boss se dobara pooch kar batata hun. "
+                            "Thodi der intezar karein."
                         )
                         human_wait(reply)
-                        send_whatsapp_message(sender, reply)
+                        if send_whatsapp_message(sender, reply):
+                            _mark_seen(message_id)
                         continue
                     if msg_type in ("text", "audio") and _is_price_question(text):
                         service = _service_name(text)
@@ -1148,12 +1266,27 @@ def receive_webhook():
                                 "Thodi der intezar karein."
                             )
                         human_wait(reply)
-                        send_whatsapp_message(sender, reply)
+                        if send_whatsapp_message(sender, reply):
+                            _mark_seen(message_id)
                         continue
 
                     # 2) Write the reply: the AI first, the rules if the
-                    # AI is not available.
+                    # AI is not available. If a price request is already
+                    # waiting, the AI is told about it, so it does not
+                    # start over with a generic greeting.
+                    if pending and pending["stage"] == "awaiting_boss":
+                        ai_prompt = (ai_prompt or "") + (
+                            " [Note: this client already asked for the "
+                            f"price of {pending['service']}. The boss has "
+                            "already been asked and has not replied yet. "
+                            "Do not ask about the price again. If the "
+                            "client asks about it, say the boss has been "
+                            "asked and the price will be shared as soon "
+                            "as it comes.]"
+                        )
                     reply = ai_reply(ai_prompt)
+                    if reply:
+                        reply = _strip_unwanted_greeting(reply, text)
                     if reply:
                         print("Reply source: AI", flush=True)
                         ai_used = True
@@ -1181,11 +1314,13 @@ def receive_webhook():
                         if tmpdir:
                             shutil.rmtree(tmpdir, ignore_errors=True)
                         if sent_as_voice:
+                            _mark_seen(message_id)
                             continue
 
                     # 3) Wait like a human typing, then send.
                     human_wait(reply)
-                    send_whatsapp_message(sender, reply)
+                    if send_whatsapp_message(sender, reply):
+                        _mark_seen(message_id)
     except Exception as error:  # noqa: BLE001 - never crash the webhook
         print("Error handling webhook:", error, flush=True)
 
