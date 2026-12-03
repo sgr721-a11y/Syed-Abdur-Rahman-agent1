@@ -33,6 +33,8 @@ Voice messages:
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import os
 import random
@@ -50,6 +52,11 @@ app = Flask(__name__)
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "1442990835572020")
+# Meta app secret, for checking the X-Hub-Signature-256 header on
+# incoming webhooks. If it is not set, the check is skipped (with a
+# warning) so the webhook keeps working. Set it in the server settings
+# when the app secret is available in Meta > App Settings > Basic.
+APP_SECRET = os.environ.get("APP_SECRET", "")
 # Free AI key (Google AI Studio, Gemini free tier). If it is not set, or the
 # AI call fails for any reason, the reply rules below answer instead, so
 # clients always get a reply.
@@ -79,19 +86,61 @@ CONFIRMED_ORDERS = []
 # Messages already answered, by their WhatsApp message id. Meta sends
 # the same message again if our reply is slow, and without this the
 # client would get the same reply two or three times. An id is recorded
-# only after the reply for it has been sent, so a retry after a failed
-# send still gets an answer. Entries older than an hour are dropped.
+# as soon as processing starts (so a fast re-delivery arriving while
+# the first is still being worked on is skipped), and it is removed
+# again if the reply send fails, so a retry after a failed send still
+# gets an answer. Entries older than an hour are dropped.
 SEEN_MESSAGES = {}
 
 
 def _mark_seen(message_id):
-    """Record that a message has been answered, so a Meta retry does not answer it again."""
+    """Record that a message is being answered, so a Meta retry does not answer it again."""
     if not message_id:
         return
     now = time.time()
     for old_id in [mid for mid, when in SEEN_MESSAGES.items() if now - when > 3600]:
         SEEN_MESSAGES.pop(old_id, None)
     SEEN_MESSAGES[message_id] = now
+
+
+def _unmark_seen(message_id):
+    """Forget a message id, so a later retry is processed again.
+
+    Used only when the reply send failed: the client never got an
+    answer, so a Meta retry must not be skipped.
+    """
+    if message_id:
+        SEEN_MESSAGES.pop(message_id, None)
+
+
+# Unique request ids for price approvals: HAM-PRICE-2026-0001,
+# HAM-PRICE-2026-0002, and so on. The counter is in the server's
+# memory for now, like the pending requests; it will move to the
+# database with them, so ids stay unique across restarts.
+_REQUEST_COUNTER = 0
+
+
+def _next_request_id():
+    """The next unique price-request id."""
+    global _REQUEST_COUNTER
+    _REQUEST_COUNTER += 1
+    return f"HAM-PRICE-2026-{_REQUEST_COUNTER:04d}"
+
+
+# When the boss last messaged the agent (seconds since the epoch, or
+# None if the boss has never messaged). WhatsApp only lets the agent
+# send the boss a free-form message within 24 hours of the boss's last
+# message; outside that window Meta rejects the delivery (error
+# 131047). The agent checks this before asking the boss, instead of
+# claiming the boss was asked when the message never arrived.
+BOSS_LAST_SEEN = None
+
+
+def _boss_window_open():
+    """True only if the boss messaged the agent less than 24 hours ago."""
+    if BOSS_LAST_SEEN is None:
+        return False
+    return (time.time() - BOSS_LAST_SEEN) < 24 * 3600
 
 SHOP_ADDRESS = (
     "Hamqadam Printers, Shop No. 4, Secretariat Gate ke paas, "
@@ -201,13 +250,19 @@ def _is_price_question(text):
 
     Clients ask in many ways: "price kya hai", "kitna lagega", "kharcha
     kitna hai", "kitni fee hai", "total kitna hoga". All of those must
-    reach the boss, so the word list is deliberately wide.
+    reach the boss, so the word list is deliberately wide. Clients also
+    ask in Urdu script ("ڈومیسائل کتنے پیسے پر بناتی ہو"), so the Urdu
+    words are checked too. Lower-casing does not change Urdu script.
     """
     return _has(
         (text or "").lower(), "price", "fee", "charges", "kitn",
         "pais", "rate", "cost", "kimat", "qeemat", "qimat", "kharc",
         "lagega", "lagay", "amount", "total", "bill", "daam", "mol",
+        "قیمت", "کتنے", "کتنا", "کتنی", "پیسے", "فیس", "خرچہ", "خرچ",
+        "روپے", "چارج",
     )
+
+
 def _looks_like_price(text):
     """True if the boss's message looks like a price, not a question.
 
@@ -272,17 +327,94 @@ def _is_boss_confirmation(text):
     return "ok" in text.split()
 
 
+def _classify_boss_message(boss_text, pending_count):
+    """Classify one boss message, so it is routed by what it is.
+
+    Categories:
+      "command_pending" - the boss asks what is pending.
+      "command_orders" - the boss asks for the confirmed orders.
+      "command_today" - the boss asks for today's summary.
+      "command_week" - the boss asks for the week's summary.
+      "command_customer" - the boss asks what a customer said.
+      "price" - a short message with a number, while a client waits.
+      "confirmation" - a short affirmative (ok, confirm, done).
+      "question" - it asks something ("?" or a question word).
+      "general" - everything else: a comment, an instruction in other
+        words, an acknowledgement. A general message is never a price
+        and is never forwarded to a client.
+    Commands are checked first, because they are explicit. A price is
+    only a price when a request is actually pending; a bare number
+    with nothing pending is general, not a price.
+    """
+    low = (boss_text or "").lower()
+    if _has(
+        low, "pending", "approvals", "approval", "waiting",
+        "wait kar", "kaun wait", "kis ki price", "list",
+    ):
+        return "command_pending"
+    if _has(
+        low, "confirmed orders", "orders list", "show orders",
+        "order list", "kitne orders",
+    ):
+        return "command_orders"
+    if _has(low, "week", "hafta", "hafte", "is hafte", "this week"):
+        return "command_week"
+    if _has(low, "aaj", "today", "aaj ki", "inquiries", "inquiry"):
+        return "command_today"
+    if _has(
+        low, "customer ne kya kaha", "kya kaha", "kya bola", "what did",
+        "conversation", "summary",
+    ):
+        return "command_customer"
+    if pending_count > 0 and _looks_like_price(boss_text):
+        return "price"
+    if _is_boss_confirmation(boss_text):
+        return "confirmation"
+    if ("?" in (boss_text or "")) or _has(
+        low, "kya", "kitne", "kis", "kab", "kahan", "kaun", "konsa", "kin",
+    ):
+        return "question"
+    return "general"
+
+
 def _pending_list_text():
-    """The pending price approvals, for the boss to see."""
+    """The pending price approvals, for the boss to see.
+
+    Each line carries its request id, so the boss can answer with the
+    id and the agent matches the right request.
+    """
     if not PENDING_PRICES:
         return "Koi price request pending nahi hai."
     lines = ["Pending price approvals:"]
     for number, entry in PENDING_PRICES.items():
+        request_id = entry.get("request_id", "")
         lines.append(
-            f"- {entry.get('name') or 'Client'} +{number}: "
+            f"- {request_id + ' ' if request_id else ''}"
+            f"{entry.get('name') or 'Client'} +{number}: "
             f"{entry['service']} ({entry['stage']})"
         )
     return "\n".join(lines)
+
+
+def _summary_text(heading):
+    """The in-memory business summary, for the boss.
+
+    Counts and lists come from the pending requests and confirmed
+    orders stored in this server's memory. There is no database yet,
+    so this is only the record since the last restart, not a full
+    day's or week's history; the note says so honestly.
+    """
+    return (
+        f"{heading}\n"
+        f"Pending requests: {len(PENDING_PRICES)}\n"
+        f"Confirmed orders: {len(CONFIRMED_ORDERS)}\n\n"
+        + _pending_list_text()
+        + "\n\n"
+        + _orders_list_text()
+        + "\n\nYe sirf un requests ka record hai jo abhi pending ya "
+        "confirmed hain. Poori history mere paas nahi hai, kyun ke abhi "
+        "koi database nahi hai."
+    )
 
 
 def _orders_list_text():
@@ -544,6 +676,7 @@ AI_SYSTEM_PROMPT = (
     "order unless it was actually done. Never share one customer's information "
     "with another customer."
 )
+
 # The boss (business owner) talks to the same assistant, but as the
 # owner, not a customer. The boss's messages are answered by the AI
 # with the live pending requests as context, so the boss gets a real,
@@ -604,7 +737,7 @@ def ai_reply(text):
         return reply or None
     except Exception as error:  # noqa: BLE001 - any AI failure falls back
         print("AI reply failed:", error, flush=True)
-    return None
+        return None
 
 
 def ai_boss_reply(boss_text, context):
@@ -896,15 +1029,24 @@ def human_wait(reply):
 def send_whatsapp_message(to, body):
     """Send one text message to a client through the WhatsApp Cloud API.
 
-    Returns True if Meta accepted it. If no token is set (local test),
-    it only prints the reply and returns False - it never sends anything.
+    Returns the WhatsApp message id Meta gave the sent message, or
+    True if Meta accepted it but gave no id, or None if the send
+    failed. Callers only test it as true/false, so returning the id
+    does not change their behaviour - but the id is needed to match a
+    later delivery-failure report to the request it belonged to.
+
+    Note: Meta returns 200 here even when the message is later
+    reported undelivered (for example error 131047, the 24-hour
+    window closed). A True return means Meta accepted the message,
+    not that it was delivered. Delivery failures arrive later through
+    the status webhook, and are handled there.
     """
     if not WHATSAPP_TOKEN:
         print("[test mode] No WHATSAPP_TOKEN set. Would send to", to, ":", body, flush=True)
-        return False
+        return None
     if not PHONE_NUMBER_ID:
         print("[error] PHONE_NUMBER_ID is not set.", flush=True)
-        return False
+        return None
 
     url = f"{GRAPH_URL}/{PHONE_NUMBER_ID}/messages"
     headers = {
@@ -920,7 +1062,15 @@ def send_whatsapp_message(to, body):
     }
     response = requests.post(url, headers=headers, json=payload, timeout=30)
     print("Meta reply:", response.status_code, response.text[:300], flush=True)
-    return response.status_code == 200
+    if response.status_code != 200:
+        return None
+    try:
+        messages = (response.json() or {}).get("messages") or []
+        if messages and messages[0].get("id"):
+            return messages[0]["id"]
+    except Exception:  # noqa: BLE001 - a 200 without an id still counts
+        pass
+    return True
 
 
 def send_voice_message(to, mp3_path):
@@ -989,11 +1139,29 @@ def handle_boss_message(message):
 
     The boss's message is either a price (or an answer) for a waiting
     client, or a question for that client. If no client is waiting, the
-    agent asks the boss which client it is about.
+    agent asks the boss which client it is about. Every boss message is
+    classified first (see _classify_boss_message), so a general message
+    is never treated as a price and never forwarded to a client.
     """
     msg_type = message.get("type", "")
     message_id = message.get("id", "")
     mark_read_and_typing(message_id)
+
+    # The boss messaged: the 24-hour window for sending the boss a
+    # message is now open.
+    global BOSS_LAST_SEEN
+    BOSS_LAST_SEEN = time.time()
+
+    def _tell_boss(text):
+        """Send a reply to the boss; forget this message if it fails.
+
+        If the reply never reaches the boss, a Meta retry of the
+        boss's message must be processed again, not skipped.
+        """
+        if send_whatsapp_message(BOSS_NUMBER, text):
+            return True
+        _unmark_seen(message_id)
+        return False
 
     if msg_type == "text":
         boss_text = message.get("text", {}).get("body", "")
@@ -1003,8 +1171,7 @@ def handle_boss_message(message):
         audio_bytes = download_whatsapp_media(media_id) if media_id else None
         boss_text = transcribe_audio(audio_bytes, mime) if audio_bytes else ""
         if not boss_text:
-            send_whatsapp_message(
-                BOSS_NUMBER,
+            _tell_boss(
                 "Aap ka voice message mil gaya hai, lekin main is waqt "
                 "sun nahi paya. Price ya sawal text me bhej dein.",
             )
@@ -1016,75 +1183,91 @@ def handle_boss_message(message):
     if not boss_text:
         return True
 
-    low = boss_text.lower()
+    # Classify first: commands need no target client, and a general
+    # message must never be treated as a price.
+    category = _classify_boss_message(boss_text, len(PENDING_PRICES))
 
-    # Boss commands: the boss can ask what is pending, what is confirmed,
-    # and what a customer said. These need no target client.
-    if _has(
-        low, "pending", "approvals", "approval", "waiting",
-        "wait kar", "kaun wait", "kis ki price", "list",
-    ):
-        send_whatsapp_message(BOSS_NUMBER, _pending_list_text())
+    if category == "command_pending":
+        _tell_boss(_pending_list_text())
         return True
-    if _has(
-        low, "confirmed orders", "orders list", "show orders",
-        "order list", "kitne orders",
-    ):
-        send_whatsapp_message(BOSS_NUMBER, _orders_list_text())
+    if category == "command_orders":
+        _tell_boss(_orders_list_text())
         return True
-    if _has(low, "aaj", "today", "aaj ki", "inquiries", "inquiry"):
-        send_whatsapp_message(
-            BOSS_NUMBER,
-            _pending_list_text()
-            + "\n\n"
-            + _orders_list_text()
-            + "\n\nYe sirf un requests ka record hai jo abhi pending ya "
-            "confirmed hain. Poori din ki history mere paas nahi hai.",
-        )
+    if category == "command_today":
+        _tell_boss(_summary_text("Aaj ki summary:"))
         return True
-    if _has(
-        low, "customer ne kya kaha", "kya kaha", "kya bola", "what did",
-        "conversation", "summary",
-    ):
+    if category == "command_week":
+        _tell_boss(_summary_text("Hafte ki summary:"))
+        return True
+    if category == "command_customer":
         numbers = re.findall(r"(?:\+?92|0)?3\d{9}", boss_text)
         if numbers:
             candidate = _normalize_number(numbers[0])
             entry = PENDING_PRICES.get(candidate)
             if entry:
-                send_whatsapp_message(
-                    BOSS_NUMBER,
+                _tell_boss(
                     f"{entry.get('name') or 'Client'} +{candidate}: "
                     f"{entry['service']} ({entry['stage']}). "
+                    f"Request ID: {entry.get('request_id', 'nahi hai')}. "
                     f"Un ka message tha: '{entry.get('message', '')}'. "
                     "Poori conversation ka record mere paas nahi hai, "
                     "sirf un ki price wali darkhwast ka record hai.",
                 )
             else:
-                send_whatsapp_message(
-                    BOSS_NUMBER,
+                _tell_boss(
                     "Is client ki koi pending request nahi hai.",
                 )
         else:
-            send_whatsapp_message(
-                BOSS_NUMBER,
+            _tell_boss(
                 "Kis client ke bare mein poochna hai? Client ka number "
                 "bhej dein.",
             )
         return True
 
-    # Which client is this about? A client number in the boss's message
-    # wins; otherwise the most recent waiting client.
+    # Which client is this about? A request id in the boss's message
+    # wins: it names one exact request. Otherwise a client number in
+    # the message wins. If neither is given and exactly one request is
+    # pending, that is the one. If several are pending and no id or
+    # number is given, do NOT guess: ask the boss which request it
+    # belongs to, and forward nothing to any client.
     target = None
-    numbers = re.findall(r"(?:\+?92|0)?3\d{9}", boss_text)
-    if numbers:
-        candidate = _normalize_number(numbers[0])
-        if candidate in PENDING_PRICES:
-            target = candidate
-    if target is None and PENDING_PRICES:
-        target = next(reversed(PENDING_PRICES))
+    request_match = re.search(
+        r"HAM-PRICE-2026-\d{4}", boss_text, re.IGNORECASE
+    )
+    if request_match:
+        wanted = request_match.group(0).upper()
+        for number, entry in PENDING_PRICES.items():
+            if (entry.get("request_id") or "").upper() == wanted:
+                target = number
+                break
+        if target is None:
+            _tell_boss(
+                f"Request {wanted} ki koi pending request nahi hai. "
+                "Meharbani karke request ID dobara bhej dein.",
+            )
+            return True
     if target is None:
-        send_whatsapp_message(
-            BOSS_NUMBER,
+        numbers = re.findall(r"(?:\+?92|0)?3\d{9}", boss_text)
+        if numbers:
+            candidate = _normalize_number(numbers[0])
+            if candidate in PENDING_PRICES:
+                target = candidate
+            else:
+                _tell_boss(
+                    f"Client +{candidate} ki koi pending request nahi hai.",
+                )
+                return True
+    if target is None and len(PENDING_PRICES) == 1:
+        target = next(iter(PENDING_PRICES))
+    if target is None and PENDING_PRICES:
+        _tell_boss(
+            "Boss, aap kis request ki baat kar rahe hain? Meharbani "
+            "karke Request ID bata dein. Kai requests pending hain, "
+            "is liye main andaza nahi laga sakta.",
+        )
+        return True
+    if target is None:
+        _tell_boss(
             "Kis client ke liye hai? Client ka number bhej dein, "
             "main un ko bata dunga.",
         )
@@ -1092,10 +1275,25 @@ def handle_boss_message(message):
 
     entry = PENDING_PRICES[target]
     service = entry["service"]
-    is_question = ("?" in boss_text) or _has(
-        low, "kya", "kitne", "kis", "kab", "kahan", "kaun", "konsa", "kin",
-    )
-    if entry["stage"] == "awaiting_order_confirmation" and _is_boss_confirmation(boss_text):
+    if category == "price" and entry["stage"] == "awaiting_boss":
+        # The boss gave the price: tell the client warmly, ask whether
+        # they would like to proceed, and wait for their answer. Only
+        # move the request forward if the client actually got the price.
+        told = send_whatsapp_message(
+            target,
+            f"Khushkhabri! Boss se confirm ho gaya hai. {service} ki "
+            f"price {boss_text} hai. Kya aap order confirm karna "
+            "chahenge?",
+        )
+        if told:
+            entry["stage"] = "awaiting_price_acceptance"
+            entry["price"] = boss_text
+            _tell_boss("Ji, client ko price bata di hai.")
+        else:
+            _tell_boss(
+                "Client ko price nahi ja saki, please dobara bhej dein.",
+            )
+    elif category == "confirmation" and entry["stage"] == "awaiting_order_confirmation":
         # The boss confirmed the order: tell the client, record it,
         # and close the request.
         told = send_whatsapp_message(
@@ -1112,49 +1310,23 @@ def handle_boss_message(message):
                 "price": entry.get("price", ""),
             })
             PENDING_PRICES.pop(target, None)
-            send_whatsapp_message(
-                BOSS_NUMBER, "Ji, client ko order confirmation bata di hai."
-            )
+            _tell_boss("Ji, client ko order confirmation bata di hai.")
         else:
-            send_whatsapp_message(
-                BOSS_NUMBER,
+            _tell_boss(
                 "Client ko order confirmation nahi ja saki, please dobara "
                 "bhej dein.",
             )
-    elif is_question:
+    elif category == "question":
         # The boss asked something: ask the client.
         told = send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
         if told:
             entry["stage"] = "awaiting_client"
-            send_whatsapp_message(
-                BOSS_NUMBER,
+            _tell_boss(
                 "Ji, client se pooch liya hai. Jawab aate hi aap ko bhej dunga.",
             )
         else:
-            send_whatsapp_message(
-                BOSS_NUMBER,
+            _tell_boss(
                 "Client ko aap ka sawal nahi ja saka, please dobara bhej dein.",
-            )
-    elif entry["stage"] == "awaiting_boss" and _looks_like_price(boss_text):
-        # The boss gave the price: tell the client warmly, ask whether
-        # they would like to proceed, and wait for their answer. Only
-        # move the request forward if the client actually got the price.
-        told = send_whatsapp_message(
-            target,
-            f"Khushkhabri! Boss se confirm ho gaya hai. {service} ki "
-            f"price {boss_text} hai. Kya aap order confirm karna "
-            "chahenge?",
-        )
-        if told:
-            entry["stage"] = "awaiting_price_acceptance"
-            entry["price"] = boss_text
-            send_whatsapp_message(
-                BOSS_NUMBER, "Ji, client ko price bata di hai."
-            )
-        else:
-            send_whatsapp_message(
-                BOSS_NUMBER,
-                "Client ko price nahi ja saki, please dobara bhej dein.",
             )
     else:
         # Anything else the boss says - a comment, an acknowledgement,
@@ -1163,7 +1335,7 @@ def handle_boss_message(message):
         # the actual client and stage, not the same canned line. A
         # short "ok" while a price is still being worked out also tells
         # the client the boss saw the request.
-        if _is_boss_confirmation(boss_text) and entry["stage"] in (
+        if category == "confirmation" and entry["stage"] in (
             "awaiting_boss", "awaiting_client",
         ):
             send_whatsapp_message(
@@ -1178,7 +1350,7 @@ def handle_boss_message(message):
                 f"{entry.get('name') or 'Client'} +{target} ({service}) "
                 f"ki request {entry['stage']} stage par hai."
             )
-        send_whatsapp_message(BOSS_NUMBER, reply)
+        _tell_boss(reply)
     return True
 
 
@@ -1284,6 +1456,63 @@ def verify_webhook():
     return "Verification failed.", 403
 
 
+# Whether the missing-APP_SECRET warning has already been logged,
+# so it does not fill the logs on every webhook call.
+_SIGNATURE_WARNING_LOGGED = False
+
+
+def _handle_delivery_statuses(value):
+    """Handle Meta's delivery-status reports for messages we sent.
+
+    Meta reports a delivery failure asynchronously, after the send
+    call already returned 200. The important one is error 131047:
+    the message could not be delivered because the 24-hour
+    customer-service window had closed. If the failed message was a
+    price approval request sent to the boss, the waiting client is
+    told plainly that the boss could not be reached, and the request
+    is marked so it is never claimed as sent. A failure that matches
+    no request is only logged.
+    """
+    for status in value.get("statuses", []) or []:
+        if status.get("status") != "failed":
+            continue
+        errors = status.get("errors") or []
+        error = errors[0] if errors else {}
+        code = error.get("code")
+        detail = (
+            (error.get("message") or "")
+            + " "
+            + ((error.get("error_data") or {}).get("details") or "")
+        )
+        is_window_error = str(code) == "131047" or (
+            "24" in detail
+            and ("hour" in detail.lower() or "window" in detail.lower())
+        )
+        failed_id = status.get("id", "")
+        if not is_window_error:
+            print(
+                f"Delivery failed: message {failed_id} code={code}",
+                flush=True,
+            )
+            continue
+        print(
+            "Delivery failed (24-hour window closed, 131047): "
+            f"message {failed_id}",
+            flush=True,
+        )
+        for client_number, entry in list(PENDING_PRICES.items()):
+            if entry.get("boss_wamid") and entry["boss_wamid"] == failed_id:
+                entry["boss_delivery_failed"] = True
+                entry["boss_wamid"] = None
+                send_whatsapp_message(
+                    client_number,
+                    "Boss se abhi rabta nahi ho raha (WhatsApp ki "
+                    "24 ghante ki window band hai). Aap seedha boss "
+                    f"se baat kar lein: {BOSS_DISPLAY}.",
+                )
+                break
+
+
 @app.route("/webhook", methods=["POST"])
 def receive_webhook():
     """Meta sends a client's message here.
@@ -1291,6 +1520,29 @@ def receive_webhook():
     We read the sender and the message, write a reply, and send it back.
     We always answer 200 quickly, so Meta does not send the same message twice.
     """
+    global _SIGNATURE_WARNING_LOGGED
+    # Meta signs every webhook with the app secret (X-Hub-Signature-256).
+    # If the secret is set, a missing or wrong signature is rejected:
+    # without this check anyone who knows the webhook URL could send
+    # fake events. If the secret is not set, the check is skipped so
+    # the webhook keeps working, with a warning logged once.
+    if APP_SECRET:
+        signature = request.headers.get("X-Hub-Signature-256", "")
+        raw_body = request.get_data()
+        expected = "sha256=" + hmac.new(
+            APP_SECRET.encode("utf-8"), raw_body, hashlib.sha256
+        ).hexdigest()
+        if not signature or not hmac.compare_digest(signature, expected):
+            print("Webhook signature verification failed.", flush=True)
+            return jsonify({"status": "forbidden"}), 403
+    elif not _SIGNATURE_WARNING_LOGGED:
+        _SIGNATURE_WARNING_LOGGED = True
+        print(
+            "Warning: APP_SECRET is not set; webhook signature "
+            "verification is skipped. Set APP_SECRET in the server "
+            "settings to verify Meta's signature.",
+            flush=True,
+        )
     data = request.get_json(silent=True) or {}
     print("Incoming webhook:", json.dumps(data)[:1000], flush=True)
 
@@ -1307,6 +1559,10 @@ def receive_webhook():
                     contact_name = (
                         (contacts[0].get("profile", {}) or {}).get("name", "") or ""
                     )
+                # Delivery reports for messages we sent (for example a
+                # price request to the boss that Meta could not deliver
+                # because the 24-hour window had closed).
+                _handle_delivery_statuses(value)
                 for message in value.get("messages", []):
                     sender = message.get("from", "")
                     msg_type = message.get("type", "")
@@ -1318,6 +1574,12 @@ def receive_webhook():
                     # client gets the same reply two or three times.
                     if message_id and message_id in SEEN_MESSAGES:
                         continue
+                    # Record the id at once, before any slow AI or voice
+                    # work: a fast re-delivery arriving while the first
+                    # copy is still being processed is skipped. If the
+                    # reply send later fails, the id is removed again
+                    # (see _unmark_seen), so a retry still gets an answer.
+                    _mark_seen(message_id)
                     # A message from the boss is not a client message:
                     # it is a price or a question for a waiting client.
                     if _normalize_number(sender) == BOSS_NUMBER:
@@ -1498,6 +1760,8 @@ def receive_webhook():
                             human_wait(reply)
                             if send_whatsapp_message(sender, reply):
                                 _mark_seen(message_id)
+                            else:
+                                _unmark_seen(message_id)
                             continue
                         if pending["stage"] == "awaiting_price_acceptance":
                             if _is_acceptance(text):
@@ -1525,6 +1789,8 @@ def receive_webhook():
                                 human_wait(reply)
                                 if send_whatsapp_message(sender, reply):
                                     _mark_seen(message_id)
+                                else:
+                                    _unmark_seen(message_id)
                                 continue
                             if _is_decline(text):
                                 # The client declined the price.
@@ -1542,6 +1808,8 @@ def receive_webhook():
                                 human_wait(reply)
                                 if send_whatsapp_message(sender, reply):
                                     _mark_seen(message_id)
+                                else:
+                                    _unmark_seen(message_id)
                                 continue
                             # A different message while a price is waiting:
                             # fall through to the normal flow below. The
@@ -1562,6 +1830,8 @@ def receive_webhook():
                                 human_wait(reply)
                                 if send_whatsapp_message(sender, reply):
                                     _mark_seen(message_id)
+                                else:
+                                    _unmark_seen(message_id)
                                 continue
                             # A different message: fall through below.
                         elif pending["stage"] == "awaiting_boss":
@@ -1580,6 +1850,8 @@ def receive_webhook():
                                 human_wait(reply)
                                 if send_whatsapp_message(sender, reply):
                                     _mark_seen(message_id)
+                                else:
+                                    _unmark_seen(message_id)
                                 continue
                             # A different message: fall through below.
                     if (
@@ -1590,7 +1862,19 @@ def receive_webhook():
                         # The client asks what the boss said, but no
                         # request is on record (for example the server
                         # restarted). Do not invent an answer: ask the
-                        # boss again.
+                        # boss again - unless the 24-hour window is
+                        # closed, in which case do not claim to ask.
+                        if not _boss_window_open():
+                            reply = (
+                                "Boss se abhi rabta nahi ho raha. Aap seedha "
+                                f"boss se baat kar lein: {BOSS_DISPLAY}."
+                            )
+                            human_wait(reply)
+                            if send_whatsapp_message(sender, reply):
+                                _mark_seen(message_id)
+                            else:
+                                _unmark_seen(message_id)
+                            continue
                         send_whatsapp_message(
                             BOSS_NUMBER,
                             f"Client +{sender} ne poocha hai ke boss se kya "
@@ -1604,16 +1888,42 @@ def receive_webhook():
                         human_wait(reply)
                         if send_whatsapp_message(sender, reply):
                             _mark_seen(message_id)
+                        else:
+                            _unmark_seen(message_id)
                         continue
                     if msg_type in ("text", "audio") and _is_price_question(text):
                         service = _service_name(text)
+                        request_id = _next_request_id()
                         PENDING_PRICES[sender] = {
+                            "request_id": request_id,
                             "service": service, "stage": "awaiting_boss",
                             "name": contact_name, "message": text,
+                            "boss_wamid": None,
                         }
-                        boss_asked = send_whatsapp_message(
+                        if not _boss_window_open():
+                            # The boss has not messaged the agent in the
+                            # last 24 hours, so Meta would reject a
+                            # message to the boss (error 131047) - and
+                            # Meta's send call returns 200 even when
+                            # delivery later fails, so the agent must
+                            # not claim the boss was asked. Do not send
+                            # to the boss. Keep the request pending, and
+                            # tell the client plainly that the boss
+                            # could not be reached.
+                            reply = (
+                                "Boss se abhi rabta nahi ho raha. Aap seedha "
+                                f"boss se baat kar lein: {BOSS_DISPLAY}."
+                            )
+                            human_wait(reply)
+                            if send_whatsapp_message(sender, reply):
+                                _mark_seen(message_id)
+                            else:
+                                _unmark_seen(message_id)
+                            continue
+                        boss_result = send_whatsapp_message(
                             BOSS_NUMBER,
                             "CUSTOMER PRICE APPROVAL REQUEST\n"
+                            f"Request ID: {request_id}\n"
                             f"Customer Name: {contact_name or 'not given'}\n"
                             f"Customer Number: +{sender}\n"
                             f"Product/Service: {service}\n"
@@ -1621,9 +1931,14 @@ def receive_webhook():
                             "REQUEST: Please provide the approved price or "
                             "deal for this customer.",
                         )
+                        boss_asked = bool(boss_result)
+                        if isinstance(boss_result, str):
+                            # The id Meta gave the boss message, so a
+                            # later delivery-failure report can be
+                            # matched to this request.
+                            PENDING_PRICES[sender]["boss_wamid"] = boss_result
                         if not boss_asked:
-                            # The boss could not be reached (for example the
-                            # 24-hour message window closed): say so plainly
+                            # The boss could not be reached: say so plainly
                             # and share the boss's number instead.
                             PENDING_PRICES.pop(sender, None)
                             reply = (
@@ -1646,6 +1961,8 @@ def receive_webhook():
                         human_wait(reply)
                         if send_whatsapp_message(sender, reply):
                             _mark_seen(message_id)
+                        else:
+                            _unmark_seen(message_id)
                         continue
 
                     # 2) Write the reply: the AI first, the rules if the
@@ -1715,6 +2032,8 @@ def receive_webhook():
                     human_wait(reply)
                     if send_whatsapp_message(sender, reply):
                         _mark_seen(message_id)
+                    else:
+                        _unmark_seen(message_id)
     except Exception as error:  # noqa: BLE001 - never crash the webhook
         print("Error handling webhook:", error, flush=True)
 
