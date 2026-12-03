@@ -21,24 +21,27 @@ Secrets are NEVER written in this file.
     Set it in the server settings too (see .env.example).
 
 Voice messages:
-  When a client sends a voice note, we answer with a real voice message
-  in Urdu: a free Urdu voice (ur-PK-AsadNeural) speaks the reply, in
-  Urdu script, and we send it as an audio message. If any voice step
-  fails, we send the same reply as text instead, so the client always
-  gets an answer.
+  When a client sends a voice note, we first listen to it: we download
+  the audio from Meta and the free AI writes down what the client said,
+  so the reply answers their actual question, not just "got your voice
+  message". Then we answer with a real voice message in Urdu: Google's
+  free Urdu voice speaks the reply, in Urdu script, and we send it as
+  an audio message. If any voice step fails, we send the same reply as
+  text instead, so the client always gets an answer.
 """
 
-import asyncio
+import base64
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
 
-import edge_tts
 import requests
 from flask import Flask, jsonify, request
+from gtts import gTTS
 
 app = Flask(__name__)
 
@@ -53,12 +56,22 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GRAPH_URL = "https://graph.facebook.com/v22.0"
 
+# The boss (Haseena). Messages from this number are the boss talking to
+# the agent, not a client. The agent asks the boss for prices and forwards
+# the boss's questions and prices between boss and client.
+BOSS_NUMBER = "923189423685"
+BOSS_DISPLAY = "+92 318 9423685"
+# Clients waiting for a price: client number -> {"service": str,
+# "stage": "awaiting_boss" or "awaiting_client"}. This lives in the
+# server's memory, so it only remembers while the server stays warm.
+# If it is forgotten, the agent asks the boss which client it is about.
+PENDING_PRICES = {}
+
 SHOP_ADDRESS = (
     "Hamqadam Printers, Shop No. 4, Secretariat Gate ke paas, "
     "Kacheri Road, Mardan"
 )
 SHOP_TIMING = "subah 9 baje se shaam 6 baje tak, Monday se Saturday. Sunday ko shop band rehti hai."
-
 
 
 # ---------------------------------------------------------------------------
@@ -77,9 +90,69 @@ def _is_greeting(text):
     message is answered directly, with no greeting at all - repeating
     "Walaikum Assalam" in every reply sounds like a machine, not a person.
     """
+    # "hi" must be a whole word: the substring check would wrongly match
+    # inside Roman Urdu words like "nahi".
     return _has(
         text, "salam", "assalam", "aoa", "a.o.a", "adab",
-        "hello", "hi ", "hey", "salaam",
+        "hello", "hey", "salaam",
+    ) or "hi" in text.split()
+
+
+def _is_english(text):
+    """True if the client wrote in English, not Roman Urdu."""
+    text = (text or "").strip().lower()
+    roman_urdu = _has(
+        text, "kya", "hai", "chahiye", "karna", "bata", "mujhe",
+        "kaise", "kis", "kab", "kahan", "salam", "assalam",
+    )
+    return (not roman_urdu) and (
+        _has(
+            text, "price", "where", "timing", "open", "address", "location",
+            "how much", "hello",
+        )
+        or "hi" in text.split()
+    )
+
+
+def _service_name(text):
+    """Name the service the client is asking about, in plain words."""
+    text = (text or "").lower()
+    if _has(text, "stamp", "e stamp", "e-stamp", "deed"):
+        return "e stamp paper"
+    if _has(text, "domicile"):
+        return "domicile"
+    if _has(text, "police", "clearance"):
+        return "police clearance certificate"
+    if _has(text, "arm", "asla", "weapon", "hathyar"):
+        return "arm licence"
+    if _has(text, "driving", "learner", "ltv", "htv", "motorcycle", "motorcar", "license", "licence"):
+        return "driving licence"
+    if _has(text, "vehicle", "transfer", "gari", "gaari"):
+        return "vehicle transfer"
+    if _has(text, "nadra", "sahulat", "biometric"):
+        return "NADRA e-Sahulat / biometric"
+    if _has(text, "job", "apply", "online"):
+        return "online apply"
+    if _has(text, "application", "complaint", "darkhast", "shikayat"):
+        return "application / complaint"
+    if _has(text, "logo", "graphic", "design", "letterhead", "letter pad"):
+        return "designing"
+    if _has(text, "website", "web "):
+        return "website"
+    if _has(text, "photo", "document", "edit", "scan", "scanning"):
+        return "photo / document editing"
+    if _has(text, "translation", "tarjuma", "tarjama", "abroad"):
+        return "translation"
+    if _has(text, "notar", "oath", "attestation", "attest"):
+        return "notarisation / attestation"
+    return "is service"
+
+
+def _is_price_question(text):
+    """True if the client is asking for a price."""
+    return _has(
+        (text or "").lower(), "price", "fee", "charges", "kitne",
+        "paisa", "rate", "cost", "kimat", "qeemat", "qimat",
     )
 
 
@@ -92,21 +165,19 @@ def generate_reply(text):
     only when the client greeted in this very message, never otherwise.
     """
     text = (text or "").strip().lower()
-    # English only if the client wrote in English: no Roman-Urdu words
-    # like "kya", "hai", "chahiye" in the message.
-    roman_urdu = _has(
-        text, "kya", "hai", "chahiye", "karna", "bata", "mujhe",
-        "kaise", "kis", "kab", "kahan", "salam", "assalam",
-    )
-    english = (not roman_urdu) and _has(
-        text, "price", "where", "timing", "open", "address", "location",
-        "how much", "hello", "hi ",
-    )
+    english = _is_english(text)
 
     # Greet only if the client greeted in this message.
     greet = "Walaikum Assalam, " if _is_greeting(text) else ""
 
     if english:
+        if text.strip() in ("yes", "yeah", "yep", "yes please"):
+            return "Sure, the boss's number is +92 318 9423685. You can call him directly."
+        if _has(text, "boss", "owner", "deal", "negotiat", "final"):
+            return (
+                greet + "for the deal, please talk to the boss directly. "
+                "His number is +92 318 9423685."
+            )
         if _has(text, "price", "how much", "charges", "fee"):
             return (
                 greet + "the price depends on the work. "
@@ -133,10 +204,28 @@ def generate_reply(text):
     # Short polite answers that need no greeting and no service question.
     if _has(text, "shukriya", "shukran", "thanks", "thank you", "mehrbani"):
         return "Koi baat nahi, khushi hui. Aur koi kaam ho to bataiye ga."
-    if text.strip() in ("ok", "okay", "theek hai", "theek he", "acha", "acha ji", "ji", "han", "haan", "yes"):
+    # A bare yes usually answers the agent's own question, "Kya boss ka
+    # number chahiye?", so share the boss's number.
+    if text.strip() in ("ji", "han", "haan", "yes", "haan ji", "ji haan", "de do", "de dein", "chahiye", "haan chahiye", "ji chahiye"):
+        return (
+            "Ji, boss ka number ye hai: +92 318 9423685. "
+            "Aap is number par rabta kar ke boss se baat kar sakte hain."
+        )
+    # A bare no answers the same question with "no": do not ask again.
+    if text.strip() in ("nahi", "no", "nahi chahiye", "zarurat nahi", "nahi hai", "not needed", "na"):
+        return "Ji theek hai, koi baat nahi. Bataiye, kis kaam ke liye rabta kiya hai?"
+    if text.strip() in ("ok", "okay", "theek hai", "theek he", "acha", "acha ji"):
         return "Ji theek hai. Bataiye, aur kya karna hai?"
     if _has(text, "allah hafiz", "khuda hafiz", "bye", "alvida"):
         return "Allah Hafiz, phir rabta karein. Hamqadam Printers hazir hai."
+
+    # Boss number and deals: the client either asked for the boss, or
+    # wants to make a deal. Both go straight to the boss's number.
+    if _has(text, "boss", "malik", "owner", "seth", "deal", "sauda", "soda", "final", "bargain", "negotiat", "number chahiye", "number de", "number dedo", "number send", "number bhej"):
+        return (
+            "Deal ke liye boss se baat karni hogi. Boss ka number ye hai: "
+            "+92 318 9423685. Aap is number par rabta kar sakte hain."
+        )
 
     # --- Pure Urdu replies, one service at a time ---
     if _has(text, "stamp", "e stamp", "e-stamp", "deed"):
@@ -236,10 +325,11 @@ def generate_reply(text):
             "aap ko batata hun. Bataiye, aap ko kis service ki zaroorat hai?"
         )
 
-    # Fallback: polite, human, ask for details, never invent an answer.
+    # Fallback: the message was not understood, so do not guess. Ask if
+    # the client wants the boss's number.
     return (
-        greet + "Hamqadam Printers and e Stamp Vendor me khush amdeed. "
-        "Bataiye, kis kaam ke liye rabta kiya hai?"
+        greet + "maaf kijiye, main aap ki baat samajh nahi paya. "
+        "Kya boss ka number chahiye? Agar haan to bata dein."
     )
 
 
@@ -271,7 +361,18 @@ AI_SYSTEM_PROMPT = (
     "time: price depends on the service, so ask which service and what "
     "details, then say the shop will confirm the price. Never promise a "
     "result the shop cannot give. If you are unsure, say the shop will "
-    "confirm and ask for the details. Never say you are an AI, a language "
+    "confirm and ask for the details. "
+    "Prices: never invent a price. If the client asks for a price, say "
+    "you will confirm it with the boss. "
+    "Boss number rule: if you cannot understand the client's message or "
+    "cannot answer it, do not guess: ask 'Kya boss ka number chahiye?' in "
+    "the client's language. If the client says yes, or asks for the boss, "
+    "the owner, or a number, share the boss's number: +92 318 9423685. If "
+    "the client wants to make a deal, finalise a price, or negotiate, share "
+    "the boss's number +92 318 9423685 straight away and say the boss will "
+    "finalise the deal. If the client just says yes, ji, han or ok and you "
+    "cannot tell what they agreed to, assume they want the boss's number "
+    "and share +92 318 9423685. Never say you are an AI, a language "
     "model, Gemini or Muse. Keep the reply short, two or three lines."
 )
 
@@ -317,18 +418,20 @@ def ai_reply(text):
 # Urdu voice reply - a real Urdu voice speaks the reply, sent as audio.
 # Any failure returns None and the caller sends the same reply as text.
 #
-# Why this voice: Gemini's voice comes back as raw audio that needs a
+# Voice history: Gemini's voice comes back as raw audio that needs a
 # 70 MB converter program, which does not fit on the free server (50 MB
-# limit). This voice is free, needs no key, and is a real Urdu voice
-# (ur-PK-AsadNeural, a man's voice, like the shopkeeper). It speaks
-# Urdu script, so the reply text for voice messages is written in
-# Urdu script. The words are still written by the AI above.
+# limit). Microsoft's free Urdu voice (edge-tts) was tried next, but its
+# server refuses connections from this server (403), so voice replies
+# never went out - only the text fallback did. This voice is Google's
+# free Urdu voice (gTTS): no key, plain HTTPS, returns an MP3 directly,
+# and it was verified to work. It speaks Urdu script, so the reply text
+# for voice messages is written in Urdu script. The words are still
+# written by the AI above.
 # ---------------------------------------------------------------------------
 
-VOICE_NAME = "ur-PK-AsadNeural"
 # Urdu-script version of the voice-message fallback, for the voice only.
 # The text reply keeps the Roman-Urdu version.
-VOICE_FALLBACK = "آپ کا وائس میسج مل گیا ہے۔ بتائیے، کس کام کے لیے رابطہ کیا ہے؟"
+VOICE_FALLBACK = "آپ کا وائس میسج مل گیا ہے، لیکن میں اس وقت وائس نوٹ سن نہیں پایا۔ بتائیے، کس کام کے لیے رابطہ کیا ہے؟"
 
 
 def generate_urdu_voice(text):
@@ -342,9 +445,7 @@ def generate_urdu_voice(text):
     tmpdir = tempfile.mkdtemp(prefix="hamqadam-voice-")
     try:
         mp3_path = os.path.join(tmpdir, "reply.mp3")
-        asyncio.run(
-            edge_tts.Communicate(text, VOICE_NAME).save(mp3_path)
-        )
+        gTTS(text, lang="ur").save(mp3_path)
         if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
             shutil.rmtree(tmpdir, ignore_errors=True)
             return None, None
@@ -354,6 +455,89 @@ def generate_urdu_voice(text):
         print("Voice generation failed:", error, flush=True)
         shutil.rmtree(tmpdir, ignore_errors=True)
         return None, None
+
+
+def download_whatsapp_media(media_id):
+    """Download a voice note or other media file from Meta.
+
+    Returns the file bytes, or None. Two steps: ask Meta for the file's
+    download link, then download it with the same token.
+    """
+    if not WHATSAPP_TOKEN or not media_id:
+        return None
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    try:
+        meta = requests.get(
+            f"{GRAPH_URL}/{media_id}", headers=headers, timeout=10
+        )
+        if meta.status_code != 200:
+            print("Media link failed:", meta.status_code, meta.text[:200], flush=True)
+            return None
+        url = (meta.json() or {}).get("url")
+        if not url:
+            return None
+        data = requests.get(url, headers=headers, timeout=20)
+        if data.status_code != 200 or not data.content:
+            print("Media download failed:", data.status_code, flush=True)
+            return None
+        print("Media downloaded:", len(data.content), "bytes", flush=True)
+        return data.content
+    except Exception as error:  # noqa: BLE001 - no audio, use generic reply
+        print("Media download failed:", error, flush=True)
+        return None
+
+
+def transcribe_audio(audio_bytes, mime_type):
+    """Write down what the client said in a voice note, using the free AI.
+
+    Returns the transcription text, or None. The client speaks Urdu,
+    Roman Urdu, or English; the transcription keeps their language and
+    script. Without this, the agent only knows a voice note arrived,
+    not what was said in it.
+    """
+    if not GEMINI_API_KEY or not audio_bytes:
+        return None
+    try:
+        mime = (mime_type or "audio/ogg").split(";")[0].strip()
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        )
+        payload = {
+            "contents": [{
+                "parts": [
+                    {"text": (
+                        "Transcribe exactly what the person says in this "
+                        "voice message. The person speaks Urdu, Roman Urdu, "
+                        "or English. Write the transcription in the same "
+                        "language and script the person used. Return only "
+                        "the transcription, nothing else."
+                    )},
+                    {"inlineData": {
+                        "mimeType": mime,
+                        "data": base64.b64encode(audio_bytes).decode("ascii"),
+                    }},
+                ],
+            }],
+            "generationConfig": {"maxOutputTokens": 300, "temperature": 0.0},
+        }
+        response = requests.post(url, json=payload, timeout=25)
+        print("Transcribe status:", response.status_code, flush=True)
+        if response.status_code != 200:
+            print("Transcribe error:", response.text[:200], flush=True)
+            return None
+        data = response.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        if not parts:
+            return None
+        text = (parts[0].get("text") or "").strip()
+        return text or None
+    except Exception as error:  # noqa: BLE001 - no transcript, generic reply
+        print("Transcribe failed:", error, flush=True)
+        return None
 
 
 def mark_read_and_typing(message_id):
@@ -479,6 +663,103 @@ def send_voice_message(to, mp3_path):
 
 
 # ---------------------------------------------------------------------------
+# Price relay - boss <-> client, through the agent.
+#
+# The client asks for a price. The agent asks the boss. If the boss asks
+# something, the agent asks the client. When the boss gives the price,
+# the agent tells the client. The boss is recognised by her number.
+# ---------------------------------------------------------------------------
+
+def _normalize_number(number):
+    """Phone number as digits, in international form without +."""
+    digits = "".join(ch for ch in (number or "") if ch.isdigit())
+    if digits.startswith("0"):
+        digits = "92" + digits[1:]
+    return digits
+
+
+def handle_boss_message(message):
+    """Handle one message from the boss. Returns True (it was handled).
+
+    The boss's message is either a price (or an answer) for a waiting
+    client, or a question for that client. If no client is waiting, the
+    agent asks the boss which client it is about.
+    """
+    msg_type = message.get("type", "")
+    message_id = message.get("id", "")
+    mark_read_and_typing(message_id)
+
+    if msg_type == "text":
+        boss_text = message.get("text", {}).get("body", "")
+    elif msg_type == "audio":
+        media_id = message.get("audio", {}).get("id", "")
+        mime = message.get("audio", {}).get("mime_type", "audio/ogg")
+        audio_bytes = download_whatsapp_media(media_id) if media_id else None
+        boss_text = transcribe_audio(audio_bytes, mime) if audio_bytes else ""
+        if not boss_text:
+            send_whatsapp_message(
+                BOSS_NUMBER,
+                "Aap ka voice message mil gaya hai, lekin main is waqt "
+                "sun nahi paya. Price ya sawal text me bhej dein.",
+            )
+            return True
+    else:
+        return True
+
+    boss_text = (boss_text or "").strip()
+    if not boss_text:
+        return True
+
+    # Which client is this about? A client number in the boss's message
+    # wins; otherwise the most recent waiting client.
+    target = None
+    numbers = re.findall(r"(?:\+?92|0)?3\d{9}", boss_text)
+    if numbers:
+        candidate = _normalize_number(numbers[0])
+        if candidate in PENDING_PRICES:
+            target = candidate
+    if target is None and PENDING_PRICES:
+        target = next(reversed(PENDING_PRICES))
+    if target is None:
+        send_whatsapp_message(
+            BOSS_NUMBER,
+            "Kis client ke liye hai? Client ka number bhej dein, "
+            "main un ko bata dunga.",
+        )
+        return True
+
+    entry = PENDING_PRICES[target]
+    service = entry["service"]
+    low = boss_text.lower()
+    is_question = ("?" in boss_text) or _has(
+        low, "kya", "kitne", "kis", "kab", "kahan", "kaun", "konsa", "kin",
+    )
+    if is_question:
+        # The boss asked something: ask the client.
+        send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
+        entry["stage"] = "awaiting_client"
+        send_whatsapp_message(
+            BOSS_NUMBER,
+            "Ji, client se pooch liya hai. Jawab aate hi aap ko bhej dunga.",
+        )
+    else:
+        # The boss gave the price: tell the client, and close the request.
+        if len(boss_text) <= 40:
+            send_whatsapp_message(
+                target,
+                f"Boss se confirm ho gaya hai. {service} ki price "
+                f"{boss_text} hai.",
+            )
+        else:
+            send_whatsapp_message(target, f"Boss ne bataya hai: {boss_text}")
+        PENDING_PRICES.pop(target, None)
+        send_whatsapp_message(
+            BOSS_NUMBER, "Ji, client ko price bata di hai."
+        )
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Webhook routes
 # ---------------------------------------------------------------------------
 
@@ -601,6 +882,11 @@ def receive_webhook():
                     message_id = message.get("id", "")
                     if not sender:
                         continue
+                    # A message from the boss is not a client message:
+                    # it is a price or a question for a waiting client.
+                    if _normalize_number(sender) == BOSS_NUMBER:
+                        handle_boss_message(message)
+                        continue
                     if msg_type == "reaction":
                         # A reaction (emoji on a message) needs no reply.
                         # Just mark it read and move on.
@@ -608,6 +894,8 @@ def receive_webhook():
                         continue
 
                     # What did the client send? Every type gets an answer.
+                    audio_media_id = ""
+                    audio_mime = "audio/ogg"
                     if msg_type == "text":
                         text = message.get("text", {}).get("body", "")
                         ai_prompt = text
@@ -615,17 +903,18 @@ def receive_webhook():
                     elif msg_type == "audio":
                         # Voice note: answer with a voice message. The
                         # reply is written in Urdu script, because the
-                        # Urdu voice reads Urdu script correctly.
+                        # Urdu voice reads Urdu script correctly. What
+                        # the client actually said is filled in below,
+                        # after marking the message read, by listening
+                        # to the voice note.
                         text = ""
-                        ai_prompt = (
-                            "The client sent a voice message. Reply in "
-                            "polite Urdu that you received it, and ask "
-                            "which service they need. Write the reply in "
-                            "Urdu script (not Roman Urdu)."
-                        )
+                        audio_media_id = message.get("audio", {}).get("id", "")
+                        audio_mime = message.get("audio", {}).get("mime_type", "audio/ogg")
+                        ai_prompt = None
                         fallback = (
-                            "Aap ka voice message mil gaya hai. "
-                            "Bataiye, kis kaam ke liye rabta kiya hai?"
+                            "Aap ka voice message mil gaya hai, lekin main "
+                            "is waqt voice note sun nahi paya. Bataiye, kis "
+                            "kaam ke liye rabta kiya hai?"
                         )
                     elif msg_type == "image":
                         text = message.get("image", {}).get("caption", "")
@@ -714,6 +1003,89 @@ def receive_webhook():
                     # someone is typing.
                     mark_read_and_typing(message_id)
 
+                    # 1b) Voice note: listen to it first, so the reply
+                    # answers what the client actually said.
+                    transcript = None
+                    if msg_type == "audio":
+                        if audio_media_id:
+                            audio_bytes = download_whatsapp_media(audio_media_id)
+                            if audio_bytes:
+                                transcript = transcribe_audio(audio_bytes, audio_mime)
+                        if transcript:
+                            print("Voice transcript:", transcript[:200], flush=True)
+                            text = transcript
+                            ai_prompt = (
+                                transcript
+                                + " (Reply in Urdu script, not Roman Urdu.)"
+                            )
+                            fallback = None
+                        else:
+                            # Never claim the voice note was heard: it was
+                            # received, but what was said in it is unknown.
+                            ai_prompt = (
+                                "The client sent a voice message, but you "
+                                "could not hear what was said in it. Do not "
+                                "claim you heard it. Reply in polite Urdu "
+                                "that the voice message arrived but you "
+                                "could not listen to it, and ask which "
+                                "service they need. Write the reply in Urdu "
+                                "script (not Roman Urdu)."
+                            )
+
+                    # 1c) Price relay. If the client is answering the
+                    # boss's question, forward the answer to the boss.
+                    # If the client is asking for a price, ask the boss.
+                    if (
+                        sender in PENDING_PRICES
+                        and PENDING_PRICES[sender]["stage"] == "awaiting_client"
+                    ):
+                        send_whatsapp_message(
+                            BOSS_NUMBER,
+                            f"Client +{sender} ne jawab diya: '{text}'",
+                        )
+                        PENDING_PRICES[sender]["stage"] = "awaiting_boss"
+                        reply = (
+                            "Ji, boss ko aap ka jawab bhej diya hai. "
+                            "Price milte hi batata hun."
+                        )
+                        human_wait(reply)
+                        send_whatsapp_message(sender, reply)
+                        continue
+                    if msg_type in ("text", "audio") and _is_price_question(text):
+                        service = _service_name(text)
+                        PENDING_PRICES[sender] = {
+                            "service": service, "stage": "awaiting_boss",
+                        }
+                        boss_asked = send_whatsapp_message(
+                            BOSS_NUMBER,
+                            f"Client +{sender} ne {service} ki price poochi "
+                            f"hai. Un ka message: '{text}'. Price bata dein, "
+                            "ya jo poochna hai wo bata dein, main client se "
+                            "pooch lunga.",
+                        )
+                        if not boss_asked:
+                            # The boss could not be reached (for example the
+                            # 24-hour message window closed): say so plainly
+                            # and share the boss's number instead.
+                            PENDING_PRICES.pop(sender, None)
+                            reply = (
+                                "Boss se abhi rabta nahi ho raha. Aap seedha "
+                                f"boss se baat kar lein: {BOSS_DISPLAY}."
+                            )
+                        elif _is_english(text):
+                            reply = (
+                                "Let me confirm the price with the boss "
+                                "and get back to you."
+                            )
+                        else:
+                            reply = (
+                                "Ji, boss se price pooch kar batata hun. "
+                                "Thodi der intezar karein."
+                            )
+                        human_wait(reply)
+                        send_whatsapp_message(sender, reply)
+                        continue
+
                     # 2) Write the reply: the AI first, the rules if the
                     # AI is not available.
                     reply = ai_reply(ai_prompt)
@@ -731,10 +1103,12 @@ def receive_webhook():
                     # typing, so there is no extra wait. If any voice
                     # step fails, the same reply goes as text instead.
                     if msg_type == "audio":
-                        # The AI reply is already in Urdu script. The
-                        # rule fallback is Roman Urdu, so use the
-                        # Urdu-script version of it for the voice.
-                        voice_text = reply if ai_used else VOICE_FALLBACK
+                        # The AI reply is already in Urdu script. If the
+                        # AI was not available but the voice note was
+                        # understood, the reply still answers the actual
+                        # question, so speak that. Otherwise use the
+                        # Urdu-script generic version for the voice.
+                        voice_text = reply if (ai_used or transcript) else VOICE_FALLBACK
                         mp3_path, tmpdir = generate_urdu_voice(voice_text)
                         sent_as_voice = bool(
                             mp3_path and send_voice_message(sender, mp3_path)
