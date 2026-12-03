@@ -1127,7 +1127,7 @@ def receive_webhook():
                         text = ""
                         ai_prompt = (
                             "The client sent a message of a type you "
-                            "cannot see. Reply in polite Urdu and ask 
+                            "cannot see. Reply in polite Urdu and ask "
                             "which service they need."
                         )
                         fallback = (
@@ -1144,8 +1144,8 @@ def receive_webhook():
 
                     # 1b) Voice note: listen to it first, so the reply
                     # answers what the client actually said.
-                    transcript = Non
-                  
+                    transcript = None
+              
                     if msg_type == "audio":
                         if audio_media_id:
                             audio_bytes = download_whatsapp_media(audio_media_id)
