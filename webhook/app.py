@@ -7,8 +7,11 @@ What this file does, in plain words:
      We check the secret word and answer back. That is the webhook check.
   2. When a client sends a WhatsApp message, Meta sends it here with a POST.
      We read who sent it and what they said.
-  3. We write a polite reply in pure Urdu, like a human, using the rules
-     in ../agent-instructions.txt, and send it back through Meta.
+  3. We write a polite reply in pure Urdu, like a human. A free AI
+     (Gemini, key in GEMINI_API_KEY) writes a fresh reply for each
+     message; if it is not available, the reply rules in this file
+     answer instead, using ../agent-instructions.txt. Then we send the
+     reply back through Meta.
 
 Secrets are NEVER written in this file.
   - WHATSAPP_TOKEN: the Access Token from Meta. Read from the server settings.
@@ -29,6 +32,8 @@ Voice messages:
 
 import json
 import os
+import random
+import time
 
 import requests
 from flask import Flask, jsonify, request
@@ -39,6 +44,11 @@ app = Flask(__name__)
 VERIFY_TOKEN = os.environ.get("VERIFY_TOKEN", "")
 WHATSAPP_TOKEN = os.environ.get("WHATSAPP_TOKEN", "")
 PHONE_NUMBER_ID = os.environ.get("PHONE_NUMBER_ID", "1442990835572020")
+# Free AI key (Google AI Studio, Gemini free tier). If it is not set, or the
+# AI call fails for any reason, the reply rules below answer instead, so
+# clients always get a reply.
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = "gemini-2.0-flash"
 GRAPH_URL = "https://graph.facebook.com/v22.0"
 
 SHOP_ADDRESS = (
@@ -231,6 +241,119 @@ def generate_reply(text):
 
 
 # ---------------------------------------------------------------------------
+# AI reply - a fresh, polite reply written for each client message.
+# Falls back to the reply rules below when there is no key or the AI
+# call fails, so a client always gets an answer.
+# ---------------------------------------------------------------------------
+
+AI_SYSTEM_PROMPT = (
+    "You are Syed Abdur Rahman, speaking for Hamqadam Printers & e Stamp "
+    "Vendor, Shop No. 4, near Secretariat Gate, Kacheri Road, Mardan, "
+    "Pakistan. Shop timing: 9am to 6pm, Monday to Saturday. Sunday closed. "
+    "WhatsApp: +92 337 2154428. "
+    "Services: e stamp paper and deeds, domicile, police clearance "
+    "certificate, arm licence (apply, renew, change of weapon), driving "
+    "licence (learner, renew, permanent, duplicate, LTV, HTV, motorcycle, "
+    "motorcar), vehicle transfer, e-Sahulat NADRA and biometric for "
+    "government services, online applies (jobs and others), legal "
+    "application and complaint writing, graphics and logo design, "
+    "letterhead design, website design and development A to Z, photo and "
+    "document editing, scanning, professional translation for abroad, "
+    "notarisation and oath commissioner attestation. "
+    "Rules: reply in pure, polite Urdu like a warm human shopkeeper, short "
+    "sentences, one question at a time. Reply in simple English only if the "
+    "client wrote in English. Say Walaikum Assalam ONLY if the client "
+    "greeted in this message (Salam, Assalam-o-Alaikum, hello); never say "
+    "it in any other message. Never invent a price, fee, date or processing "
+    "time: price depends on the service, so ask which service and what "
+    "details, then say the shop will confirm the price. Never promise a "
+    "result the shop cannot give. If you are unsure, say the shop will "
+    "confirm and ask for the details. Never say you are an AI, a language "
+    "model, Gemini or Muse. Keep the reply short, two or three lines."
+)
+
+
+def ai_reply(text):
+    """Ask the free AI for a reply. Returns the reply text, or None.
+
+    None means: no key set, the AI call failed, or the answer came back
+    empty. The caller then uses the reply rules instead.
+    """
+    if not GEMINI_API_KEY or not (text or "").strip():
+        return None
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        )
+        payload = {
+            "system_instruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]},
+            "contents": [{"parts": [{"text": text}]}],
+            "generationConfig": {"maxOutputTokens": 200, "temperature": 0.7},
+        }
+        response = requests.post(url, json=payload, timeout=20)
+        print("AI reply status:", response.status_code, flush=True)
+        if response.status_code != 200:
+            print("AI error:", response.text[:200], flush=True)
+            return None
+        data = response.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        if not parts:
+            return None
+        reply = (parts[0].get("text") or "").strip()
+        return reply or None
+    except Exception as error:  # noqa: BLE001 - any AI failure falls back
+        print("AI reply failed:", error, flush=True)
+        return None
+
+
+def mark_read_and_typing(message_id):
+    """Mark the client's message as read (blue ticks) and show the typing
+    animation ("typing...") on their phone, in one call.
+
+    This is Meta's official Cloud API call: POST /{PHONE_NUMBER_ID}/messages
+    with status "read", the message's wamid, and typing_indicator text.
+    The typing indicator shows until our reply is sent, or for 25 seconds.
+    A failure here must never stop the reply, so errors are only logged.
+    """
+    if not WHATSAPP_TOKEN or not message_id:
+        return False
+    url = f"{GRAPH_URL}/{PHONE_NUMBER_ID}/messages"
+    headers = {
+        "Authorization": f"Bearer {WHATSAPP_TOKEN}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "messaging_product": "whatsapp",
+        "status": "read",
+        "message_id": message_id,
+        "typing_indicator": {"type": "text"},
+    }
+    try:
+        response = requests.post(url, headers=headers, json=payload, timeout=15)
+        print("Mark read + typing:", response.status_code, response.text[:200], flush=True)
+        return response.status_code == 200
+    except Exception as error:  # noqa: BLE001 - never block the reply
+        print("Mark read + typing failed:", error, flush=True)
+        return False
+
+
+def human_wait(reply):
+    """Wait a short, human-like time before sending, so the reply does not
+    arrive instantly like a machine. About 2 to 5 seconds, a little longer
+    for longer replies, with a small random variation. Always well inside
+    Meta's 25-second typing window.
+    """
+    delay = 2 + min(len(reply or "") / 40.0, 3.0) + random.uniform(0, 1.0)
+    delay = min(delay, 5.5)
+    print(f"Human wait: {delay:.1f}s", flush=True)
+    time.sleep(delay)
+
+
+# ---------------------------------------------------------------------------
 # Send a reply back through Meta
 # ---------------------------------------------------------------------------
 
@@ -384,24 +507,132 @@ def receive_webhook():
                 for message in value.get("messages", []):
                     sender = message.get("from", "")
                     msg_type = message.get("type", "")
-                    if msg_type == "text":
-                        text = message.get("text", {}).get("body", "")
-                    elif msg_type == "audio":
-                        # Voice note: reply in text for now (see the note at the
-                        # top of this file for how a real voice reply works).
-                        text = "voice message"
-                    else:
-                        # Photo, document, sticker, etc: ask what they need.
-                        text = ""
+                    message_id = message.get("id", "")
                     if not sender:
                         continue
-                    if msg_type == "audio":
-                        reply = (
+                    if msg_type == "reaction":
+                        # A reaction (emoji on a message) needs no reply.
+                        # Just mark it read and move on.
+                        mark_read_and_typing(message_id)
+                        continue
+
+                    # What did the client send? Every type gets an answer.
+                    if msg_type == "text":
+                        text = message.get("text", {}).get("body", "")
+                        ai_prompt = text
+                        fallback = None
+                    elif msg_type == "audio":
+                        # Voice note: reply in text for now (see the note at
+                        # the top of this file for how a real voice reply
+                        # works).
+                        text = ""
+                        ai_prompt = (
+                            "The client sent a voice message. Reply in "
+                            "polite Urdu that you received it, and ask "
+                            "which service they need."
+                        )
+                        fallback = (
                             "Aap ka voice message mil gaya hai. "
                             "Bataiye, kis kaam ke liye rabta kiya hai?"
                         )
+                    elif msg_type == "image":
+                        text = message.get("image", {}).get("caption", "")
+                        ai_prompt = (
+                            "The client sent a photo"
+                            + (f" with this caption: {text}" if text else "")
+                            + ". Reply in polite Urdu that you received "
+                            "it, and ask what work it is for."
+                        )
+                        fallback = (
+                            "Aap ki photo mil gayi hai. Bataiye, is photo "
+                            "ka kya kaam hai?"
+                        )
+                    elif msg_type == "document":
+                        text = message.get("document", {}).get("caption", "")
+                        ai_prompt = (
+                            "The client sent a document"
+                            + (f" with this caption: {text}" if text else "")
+                            + ". Reply in polite Urdu that you received "
+                            "it, and ask what work it is for."
+                        )
+                        fallback = (
+                            "Aap ka document mil gaya hai. Bataiye, is "
+                            "document ka kya kaam hai?"
+                        )
+                    elif msg_type == "sticker":
+                        text = ""
+                        ai_prompt = (
+                            "The client sent a sticker. Reply with a "
+                            "short, warm, polite Urdu line and ask which "
+                            "service they need."
+                        )
+                        fallback = (
+                            "Shukriya. Bataiye, kis kaam ke liye rabta "
+                            "kiya hai?"
+                        )
+                    elif msg_type == "location":
+                        text = ""
+                        ai_prompt = (
+                            "The client shared their location. Reply in "
+                            "polite Urdu that you received it, and ask "
+                            "which service they need."
+                        )
+                        fallback = (
+                            "Aap ki location mil gayi hai. Bataiye, kis "
+                            "kaam ke liye rabta kiya hai?"
+                        )
+                    elif msg_type == "contacts":
+                        text = ""
+                        ai_prompt = (
+                            "The client shared a contact. Reply in polite "
+                            "Urdu that you received it, and ask which "
+                            "service they need."
+                        )
+                        fallback = (
+                            "Contact mil gaya hai. Bataiye, kis kaam ke "
+                            "liye rabta kiya hai?"
+                        )
+                    elif msg_type == "interactive":
+                        # Button or list tap: use the tapped button's text.
+                        interactive = message.get("interactive", {})
+                        reply_data = (
+                            interactive.get("button_reply")
+                            or interactive.get("list_reply")
+                            or {}
+                        )
+                        text = reply_data.get("title", "") or reply_data.get("id", "")
+                        ai_prompt = text
+                        fallback = None
                     else:
-                        reply = generate_reply(text)
+                        # Anything else: answer politely and ask what
+                        # they need.
+                        text = ""
+                        ai_prompt = (
+                            "The client sent a message of a type you "
+                            "cannot see. Reply in polite Urdu and ask "
+                            "which service they need."
+                        )
+                        fallback = (
+                            "Aap ka message mil gaya hai. Bataiye, kis "
+                            "kaam ke liye rabta kiya hai?"
+                        )
+
+                    # 1) Blue ticks + typing animation on the client's
+                    # phone, so they see the message was read and that
+                    # someone is typing.
+                    mark_read_and_typing(message_id)
+
+                    # 2) Write the reply: the AI first, the rules if the
+                    # AI is not available.
+                    reply = ai_reply(ai_prompt)
+                    if reply:
+                        print("Reply source: AI", flush=True)
+                    else:
+                        print("Reply source: rules", flush=True)
+                        reply = fallback if fallback is not None else generate_reply(text)
+
+                    # 3) Wait like a human typing, then send.
+                    human_wait(reply)
                     send_whatsapp_message(sender, reply)
     except Exception as error:  # noqa: BLE001 - never crash the webhook
         print("Error handling webhook:", error, flush=True)
