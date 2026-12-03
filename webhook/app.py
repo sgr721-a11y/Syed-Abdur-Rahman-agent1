@@ -24,10 +24,11 @@ Voice messages:
   When a client sends a voice note, we first listen to it: we download
   the audio from Meta and the free AI writes down what the client said,
   so the reply answers their actual question, not just "got your voice
-  message". Then we answer with a real voice message in Urdu: Google's
-  free Urdu voice speaks the reply, in Urdu script, and we send it as
-  an audio message. If any voice step fails, we send the same reply as
-  text instead, so the client always gets an answer.
+  message". Then we answer with a real voice message in Urdu: Gemini's
+  own Urdu voice speaks the reply, in Urdu script, and we send it as
+  an audio message. If Gemini's voice is not available, Google's Urdu
+  voice is used instead. If any voice step fails, we send the same
+  reply as text instead, so the client always gets an answer.
 """
 
 import base64
@@ -418,34 +419,98 @@ def ai_reply(text):
 # Urdu voice reply - a real Urdu voice speaks the reply, sent as audio.
 # Any failure returns None and the caller sends the same reply as text.
 #
-# Voice history: Gemini's voice comes back as raw audio that needs a
-# 70 MB converter program, which does not fit on the free server (50 MB
-# limit). Microsoft's free Urdu voice (edge-tts) was tried next, but its
-# server refuses connections from this server (403), so voice replies
-# never went out - only the text fallback did. This voice is Google's
-# free Urdu voice (gTTS): no key, plain HTTPS, returns an MP3 directly,
-# and it was verified to work. It speaks Urdu script, so the reply text
-# for voice messages is written in Urdu script. The words are still
-# written by the AI above.
+# First choice is Gemini's own Urdu voice (gemini-2.5-flash-preview-tts),
+# the accurate one the owner asked for. Gemini returns raw PCM audio
+# (24 kHz, 16-bit, mono), which is converted to MP3 with lameenc, a tiny
+# encoder (about 500 KB). The 70 MB ffmpeg converter does not fit on the
+# free server (50 MB limit), which is why Gemini's voice was not used at
+# first. If Gemini's voice is not available, Google's Urdu voice (gTTS)
+# is used instead: no key, plain HTTPS, returns an MP3 directly. The
+# Microsoft voice (edge-tts) was tried before both and is not used: its
+# server refuses connections from this server (403). The reply text for
+# voice messages is written in Urdu script, so the voice reads it
+# correctly. The words are still written by the AI above.
 # ---------------------------------------------------------------------------
+
+GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_TTS_VOICE = "Charon"  # deep male voice, suits Syed Abdur Rahman
 
 # Urdu-script version of the voice-message fallback, for the voice only.
 # The text reply keeps the Roman-Urdu version.
 VOICE_FALLBACK = "آپ کا وائس میسج مل گیا ہے، لیکن میں اس وقت وائس نوٹ سن نہیں پایا۔ بتائیے، کس کام کے لیے رابطہ کیا ہے؟"
 
 
+def generate_gemini_voice(text, tmpdir):
+    """Speak `text` with Gemini's own Urdu voice.
+
+    Returns the MP3 path, or None. Gemini returns raw PCM audio, which
+    is converted to MP3 with lameenc (no ffmpeg needed).
+    """
+    if not GEMINI_API_KEY or not (text or "").strip():
+        return None
+    try:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{GEMINI_TTS_MODEL}:generateContent?key={GEMINI_API_KEY}"
+        )
+        payload = {
+            "contents": [{"parts": [{"text": (
+                "نرم اور مہذب لہجے میں بولیں: " + text
+            )}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {
+                    "voiceName": GEMINI_TTS_VOICE,
+                }}},
+            },
+        }
+        response = requests.post(url, json=payload, timeout=25)
+        print("Gemini TTS status:", response.status_code, flush=True)
+        if response.status_code != 200:
+            print("Gemini TTS error:", response.text[:200], flush=True)
+            return None
+        data = response.json()
+        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+        inline = (parts[0].get("inlineData") or {}) if parts else {}
+        pcm_b64 = inline.get("data")
+        if not pcm_b64:
+            print("Gemini TTS: no audio in reply", flush=True)
+            return None
+        pcm = base64.b64decode(pcm_b64)
+        import lameenc
+        encoder = lameenc.Encoder()
+        encoder.set_bit_rate(128)
+        encoder.set_in_sample_rate(24000)
+        encoder.set_channels(1)
+        encoder.set_quality(2)
+        mp3 = encoder.encode(pcm) + encoder.flush()
+        if not mp3:
+            return None
+        mp3_path = os.path.join(tmpdir, "reply.mp3")
+        with open(mp3_path, "wb") as audio_file:
+            audio_file.write(mp3)
+        print("Gemini voice ready:", mp3_path, len(mp3), "bytes", flush=True)
+        return mp3_path
+    except Exception as error:  # noqa: BLE001 - fall back to the other voice
+        print("Gemini TTS failed:", error, flush=True)
+        return None
+
+
 def generate_urdu_voice(text):
     """Speak `text` (Urdu script) with a free Urdu voice.
 
-    Returns (mp3_path, tmpdir), or (None, None) on any failure.
-    The caller deletes the temp folder afterwards.
+    First Gemini's own Urdu voice, then Google's Urdu voice if Gemini's
+    is not available. Returns (mp3_path, tmpdir), or (None, None) on any
+    failure. The caller deletes the temp folder afterwards.
     """
     if not (text or "").strip():
         return None, None
     tmpdir = tempfile.mkdtemp(prefix="hamqadam-voice-")
     try:
-        mp3_path = os.path.join(tmpdir, "reply.mp3")
-        gTTS(text, lang="ur").save(mp3_path)
+        mp3_path = generate_gemini_voice(text, tmpdir)
+        if not mp3_path:
+            mp3_path = os.path.join(tmpdir, "reply.mp3")
+            gTTS(text, lang="ur").save(mp3_path)
         if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
             shutil.rmtree(tmpdir, ignore_errors=True)
             return None, None
