@@ -21,20 +21,22 @@ Secrets are NEVER written in this file.
     Set it in the server settings too (see .env.example).
 
 Voice messages:
-  When a client sends a voice note, we reply in text for now.
-  To send a real voice reply later, the server would need to:
-    a) download the voice note from Meta, or record a short reply,
-    b) upload that audio file to Meta (POST /media), get a media ID,
-    c) send a message of type "audio" with that media ID, instead of "text".
-  That needs an audio file and a voice. The text reply below already tells
-  the client, in Urdu, that we got their voice message.
+  When a client sends a voice note, we answer with a real voice message
+  in Urdu: a free Urdu voice (ur-PK-AsadNeural) speaks the reply, in
+  Urdu script, and we send it as an audio message. If any voice step
+  fails, we send the same reply as text instead, so the client always
+  gets an answer.
 """
 
+import asyncio
 import json
 import os
 import random
+import shutil
+import tempfile
 import time
 
+import edge_tts
 import requests
 from flask import Flask, jsonify, request
 
@@ -56,6 +58,7 @@ SHOP_ADDRESS = (
     "Kacheri Road, Mardan"
 )
 SHOP_TIMING = "subah 9 baje se shaam 6 baje tak, Monday se Saturday. Sunday ko shop band rehti hai."
+
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +313,49 @@ def ai_reply(text):
         return None
 
 
+# ---------------------------------------------------------------------------
+# Urdu voice reply - a real Urdu voice speaks the reply, sent as audio.
+# Any failure returns None and the caller sends the same reply as text.
+#
+# Why this voice: Gemini's voice comes back as raw audio that needs a
+# 70 MB converter program, which does not fit on the free server (50 MB
+# limit). This voice is free, needs no key, and is a real Urdu voice
+# (ur-PK-AsadNeural, a man's voice, like the shopkeeper). It speaks
+# Urdu script, so the reply text for voice messages is written in
+# Urdu script. The words are still written by the AI above.
+# ---------------------------------------------------------------------------
+
+VOICE_NAME = "ur-PK-AsadNeural"
+# Urdu-script version of the voice-message fallback, for the voice only.
+# The text reply keeps the Roman-Urdu version.
+VOICE_FALLBACK = "آپ کا وائس میسج مل گیا ہے۔ بتائیے، کس کام کے لیے رابطہ کیا ہے؟"
+
+
+def generate_urdu_voice(text):
+    """Speak `text` (Urdu script) with a free Urdu voice.
+
+    Returns (mp3_path, tmpdir), or (None, None) on any failure.
+    The caller deletes the temp folder afterwards.
+    """
+    if not (text or "").strip():
+        return None, None
+    tmpdir = tempfile.mkdtemp(prefix="hamqadam-voice-")
+    try:
+        mp3_path = os.path.join(tmpdir, "reply.mp3")
+        asyncio.run(
+            edge_tts.Communicate(text, VOICE_NAME).save(mp3_path)
+        )
+        if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return None, None
+        print("Voice ready:", mp3_path, os.path.getsize(mp3_path), "bytes", flush=True)
+        return mp3_path, tmpdir
+    except Exception as error:  # noqa: BLE001 - any voice failure falls back
+        print("Voice generation failed:", error, flush=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return None, None
+
+
 def mark_read_and_typing(message_id):
     """Mark the client's message as read (blue ticks) and show the typing
     animation ("typing...") on their phone, in one call.
@@ -385,6 +431,51 @@ def send_whatsapp_message(to, body):
     response = requests.post(url, headers=headers, json=payload, timeout=30)
     print("Meta reply:", response.status_code, response.text[:300], flush=True)
     return response.status_code == 200
+
+
+def send_voice_message(to, mp3_path):
+    """Send an MP3 voice message to a client through the WhatsApp Cloud API.
+
+    The audio file is first uploaded (POST /media), then sent as an
+    audio message with the returned media ID. Returns True if Meta
+    accepted it.
+    """
+    if not WHATSAPP_TOKEN or not mp3_path:
+        return False
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    try:
+        with open(mp3_path, "rb") as audio_file:
+            upload = requests.post(
+                f"{GRAPH_URL}/{PHONE_NUMBER_ID}/media",
+                headers=headers,
+                data={"messaging_product": "whatsapp"},
+                files={"file": ("reply.mp3", audio_file, "audio/mpeg")},
+                timeout=30,
+            )
+        print("Voice upload:", upload.status_code, upload.text[:200], flush=True)
+        if upload.status_code != 200:
+            return False
+        media_id = (upload.json() or {}).get("id")
+        if not media_id:
+            return False
+        url = f"{GRAPH_URL}/{PHONE_NUMBER_ID}/messages"
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": to,
+            "type": "audio",
+            "audio": {"id": media_id},
+        }
+        response = requests.post(
+            url,
+            headers={**headers, "Content-Type": "application/json"},
+            json=payload, timeout=30,
+        )
+        print("Voice reply:", response.status_code, response.text[:300], flush=True)
+        return response.status_code == 200
+    except Exception as error:  # noqa: BLE001 - voice failure falls back
+        print("Voice send failed:", error, flush=True)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -522,14 +613,15 @@ def receive_webhook():
                         ai_prompt = text
                         fallback = None
                     elif msg_type == "audio":
-                        # Voice note: reply in text for now (see the note at
-                        # the top of this file for how a real voice reply
-                        # works).
+                        # Voice note: answer with a voice message. The
+                        # reply is written in Urdu script, because the
+                        # Urdu voice reads Urdu script correctly.
                         text = ""
                         ai_prompt = (
                             "The client sent a voice message. Reply in "
                             "polite Urdu that you received it, and ask "
-                            "which service they need."
+                            "which service they need. Write the reply in "
+                            "Urdu script (not Roman Urdu)."
                         )
                         fallback = (
                             "Aap ka voice message mil gaya hai. "
@@ -627,9 +719,30 @@ def receive_webhook():
                     reply = ai_reply(ai_prompt)
                     if reply:
                         print("Reply source: AI", flush=True)
+                        ai_used = True
                     else:
                         print("Reply source: rules", flush=True)
+                        ai_used = False
                         reply = fallback if fallback is not None else generate_reply(text)
+
+                    # 3) Voice note in: voice note out. The voice is
+                    # made from the same reply, in Urdu script. Making
+                    # it already takes a few seconds, like a human
+                    # typing, so there is no extra wait. If any voice
+                    # step fails, the same reply goes as text instead.
+                    if msg_type == "audio":
+                        # The AI reply is already in Urdu script. The
+                        # rule fallback is Roman Urdu, so use the
+                        # Urdu-script version of it for the voice.
+                        voice_text = reply if ai_used else VOICE_FALLBACK
+                        mp3_path, tmpdir = generate_urdu_voice(voice_text)
+                        sent_as_voice = bool(
+                            mp3_path and send_voice_message(sender, mp3_path)
+                        )
+                        if tmpdir:
+                            shutil.rmtree(tmpdir, ignore_errors=True)
+                        if sent_as_voice:
+                            continue
 
                     # 3) Wait like a human typing, then send.
                     human_wait(reply)
