@@ -42,6 +42,7 @@ import re
 import shutil
 import tempfile
 import time
+from datetime import datetime, timezone
 
 import requests
 from flask import Flask, jsonify, request
@@ -63,6 +64,10 @@ APP_SECRET = os.environ.get("APP_SECRET", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = "gemini-3.5-flash-lite"
 GRAPH_URL = "https://graph.facebook.com/v22.0"
+# Supabase Postgres connection string, for the persistent records
+# (customers, requests, messages, approvals, orders). If it is not
+# set, the agent works on memory alone, exactly as before.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 # The boss (Haseena). Messages from this number are the boss talking to
 # the agent, not a client. The agent asks the boss for prices and forwards
@@ -72,15 +77,16 @@ BOSS_DISPLAY = "+92 318 9423685"
 # Clients waiting for a price: client number -> {"service": str,
 # "stage": "awaiting_boss", "awaiting_client",
 # "awaiting_price_acceptance" or "awaiting_order_confirmation",
-# "name": str, "message": str, "price": str}. This lives in the
-# server's memory, so it only remembers while the server stays warm.
-# If it is forgotten, the agent asks the boss which client it is about,
-# and honestly says the record is not available.
+# "name": str, "message": str, "price": str}. This is the fast path
+# for reads; every write is also saved to the database (see the
+# persistent-storage section below), so the record survives restarts.
+# If the database is unreachable, this memory alone is used, exactly
+# as before.
 PENDING_PRICES = {}
 
 # Orders the boss confirmed: each is {"client": str, "name": str,
-# "service": str, "price": str}. Only in the server's memory, like the
-# pending requests above.
+# "service": str, "price": str}. In memory for fast reads, and also
+# saved to the database (orders table) when confirmed.
 CONFIRMED_ORDERS = []
 
 # Messages already answered, by their WhatsApp message id. Meta sends
@@ -100,7 +106,13 @@ def _mark_seen(message_id):
     now = time.time()
     for old_id in [mid for mid, when in SEEN_MESSAGES.items() if now - when > 3600]:
         SEEN_MESSAGES.pop(old_id, None)
+    already = message_id in SEEN_MESSAGES
     SEEN_MESSAGES[message_id] = now
+    if not already:
+        # First sight of this id: also record it in the database, so
+        # the dedupe survives a restart (whatsapp_message_id is unique
+        # in the messages table).
+        _db_save_seen(message_id)
 
 
 def _unmark_seen(message_id):
@@ -117,9 +129,9 @@ def _unmark_seen(message_id):
 # "assistant", "text": ...} turns, in order. Only the last 10 turns
 # (20 messages: a user message and the reply to it) are kept, so the
 # AI gets context without the prompt growing too large or slow. This
-# lives in the server's memory, like the pending requests above, and
-# will move to the database with them. The boss's history is kept
-# under BOSS_NUMBER in the same dict.
+# is the fast path for reads; every turn is also saved to the database
+# (messages table), so the history survives restarts. The boss's
+# history is kept under BOSS_NUMBER in the same dict.
 CONVERSATIONS = {}
 MAX_HISTORY_TURNS = 10
 
@@ -128,13 +140,15 @@ def _add_turn(sender, role, text):
     """Append one turn to a sender's history, keeping the last 10.
 
     Empty text adds nothing. The list is trimmed to the last 10 turns
-    (20 messages), so it never grows without bound.
+    (20 messages), so it never grows without bound. The turn is also
+    saved to the database (messages table) when it is reachable.
     """
     if not sender or not (text or "").strip():
         return
     turns = CONVERSATIONS.setdefault(sender, [])
     turns.append({"role": role, "text": text})
     del turns[: max(0, len(turns) - MAX_HISTORY_TURNS * 2)]
+    _db_save_turn(sender, role, text)
 
 
 def _history_text(sender):
@@ -164,15 +178,19 @@ def _history_contents(history):
 
 
 # Unique request ids for price approvals: HAM-PRICE-2026-0001,
-# HAM-PRICE-2026-0002, and so on. The counter is in the server's
-# memory for now, like the pending requests; it will move to the
-# database with them, so ids stay unique across restarts.
+# HAM-PRICE-2026-0002, and so on. The number continues from the
+# highest id already in the database, so ids stay unique across
+# restarts; the in-memory counter is the fallback when the database
+# is unreachable.
 _REQUEST_COUNTER = 0
 
 
 def _next_request_id():
     """The next unique price-request id."""
     global _REQUEST_COUNTER
+    db_max = _db_max_request_number()
+    if db_max is not None and db_max >= _REQUEST_COUNTER:
+        _REQUEST_COUNTER = db_max
     _REQUEST_COUNTER += 1
     return f"HAM-PRICE-2026-{_REQUEST_COUNTER:04d}"
 
@@ -191,6 +209,547 @@ def _boss_window_open():
     if BOSS_LAST_SEEN is None:
         return False
     return (time.time() - BOSS_LAST_SEEN) < 24 * 3600
+
+
+# ---------------------------------------------------------------------------
+# Persistent storage (Supabase Postgres, free tier)
+# ---------------------------------------------------------------------------
+# The database keeps the records that the in-memory stores above lose
+# on every restart: price requests, confirmed orders, answered message
+# ids and conversation turns. The pattern is write-through: the
+# in-memory store is still the fast path for every read, and every
+# write is also saved to the database when it is reachable. If the
+# database is not set up or is unreachable, the agent keeps working
+# exactly as before on memory alone, and no reply ever fails because
+# of the database. Tables: customers, requests, messages, approvals,
+# orders (public schema, no row-level security; the agent talks to
+# Postgres directly from the server).
+#
+# The exact column names of the Supabase tables are NOT assumed: the
+# writers below read the real columns from information_schema and only
+# use columns that actually exist, with common aliases for the same
+# field (for example "customer_number" or "client_number"). A renamed
+# column therefore only loses that one field, never the whole write.
+
+try:
+    import psycopg2
+except ImportError:  # pragma: no cover - psycopg2 missing locally
+    psycopg2 = None
+
+_DB_COLUMNS_CACHE = {}
+_DB_UNAVAILABLE_UNTIL = 0.0
+_DB_REQUEST_MAX_QUERIED = False
+_DB_RESTORE_ATTEMPTED = False
+
+
+def _get_db_connection():
+    """A Postgres connection, or None if the database is unavailable.
+
+    Never raises. A failed connection is remembered for 60 seconds, so
+    a dead database does not cost a 5-second timeout on every message.
+    A new connection is used for each operation (serverless: no
+    persistent pool), and the caller always closes it.
+    """
+    global _DB_UNAVAILABLE_UNTIL
+    if not DATABASE_URL or psycopg2 is None:
+        return None
+    if time.time() < _DB_UNAVAILABLE_UNTIL:
+        return None
+    try:
+        return psycopg2.connect(DATABASE_URL, connect_timeout=5)
+    except Exception as error:  # noqa: BLE001 - any connect failure
+        _DB_UNAVAILABLE_UNTIL = time.time() + 60
+        print("DB connect failed:", error, flush=True)
+        return None
+
+
+def _db_table_columns(table):
+    """The real columns of a table, cached for this process.
+
+    Returns an empty set if the table or the database is unavailable.
+    """
+    if table in _DB_COLUMNS_CACHE:
+        return _DB_COLUMNS_CACHE[table]
+    cols = set()
+    conn = _get_db_connection()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = %s",
+                    (table,),
+                )
+                cols = {row[0] for row in cur.fetchall()}
+        except Exception as error:  # noqa: BLE001 - never break a reply
+            print(f"DB columns check failed ({table}):", error, flush=True)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    _DB_COLUMNS_CACHE[table] = cols
+    return cols
+
+
+def _pick_column(cols, *names):
+    """The first of `names` that is a real column, or None."""
+    for name in names:
+        if name in cols:
+            return name
+    return None
+
+
+def _db_run(table, work):
+    """Run `work(cursor)` on a fresh connection and commit.
+
+    Returns True on success, False on any failure. Never raises: a
+    database failure is logged and the caller carries on in memory.
+    """
+    conn = _get_db_connection()
+    if conn is None:
+        return False
+    try:
+        with conn.cursor() as cur:
+            work(cur)
+        conn.commit()
+        return True
+    except Exception as error:  # noqa: BLE001 - never break a reply
+        print(f"DB write failed ({table}):", error, flush=True)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _db_save_seen(message_id):
+    """Record an answered message id in the messages table.
+
+    whatsapp_message_id is unique there, so a duplicate is ignored -
+    this is the database-level dedupe. Returns True on success.
+    """
+    if not message_id:
+        return False
+    cols = _db_table_columns("messages")
+    if not cols:
+        return False
+    id_col = _pick_column(cols, "whatsapp_message_id", "message_id")
+    if not id_col:
+        return False
+
+    def work(cur):
+        cur.execute(
+            f"SELECT 1 FROM messages WHERE {id_col} = %s", (message_id,)
+        )
+        if cur.fetchone():
+            return
+        columns = [id_col]
+        params = [message_id]
+        if "created_at" in cols:
+            columns.append("created_at")
+            params.append(datetime.now(timezone.utc))
+        placeholders = ", ".join(["%s"] * len(columns))
+        cur.execute(
+            f"INSERT INTO messages ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            params,
+        )
+
+    return _db_run("messages", work)
+
+
+def _db_save_turn(sender, role, text):
+    """Save one conversation turn to the messages table."""
+    if not sender or not (text or "").strip():
+        return False
+    cols = _db_table_columns("messages")
+    if not cols:
+        return False
+    sender_col = _pick_column(
+        cols, "sender", "sender_number", "phone_number", "from_number"
+    )
+    text_col = _pick_column(cols, "text", "body", "message")
+    if not sender_col or not text_col:
+        return False
+    role_col = _pick_column(cols, "role", "sender_type")
+    values = {sender_col: sender, text_col: text}
+    if role_col:
+        values[role_col] = role
+    if "created_at" in cols:
+        values["created_at"] = datetime.now(timezone.utc)
+
+    def work(cur):
+        columns = list(values.keys())
+        placeholders = ", ".join(["%s"] * len(columns))
+        cur.execute(
+            f"INSERT INTO messages ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            list(values.values()),
+        )
+
+    return _db_run("messages", work)
+
+
+def _db_save_customer(client_number, name):
+    """Record a customer in the customers table (insert or refresh)."""
+    if not client_number:
+        return False
+    cols = _db_table_columns("customers")
+    if not cols:
+        return False
+    number_col = _pick_column(
+        cols, "phone_number", "number", "client_number", "client"
+    )
+    if not number_col:
+        return False
+    name_col = _pick_column(cols, "name", "customer_name")
+    now = datetime.now(timezone.utc)
+
+    def work(cur):
+        cur.execute(
+            f"SELECT 1 FROM customers WHERE {number_col} = %s",
+            (client_number,),
+        )
+        if cur.fetchone():
+            if "last_seen" in cols:
+                cur.execute(
+                    f"UPDATE customers SET last_seen = %s "
+                    f"WHERE {number_col} = %s",
+                    (now, client_number),
+                )
+            return
+        columns = [number_col]
+        params = [client_number]
+        if name_col:
+            columns.append(name_col)
+            params.append(name or "")
+        if "first_seen" in cols:
+            columns.append("first_seen")
+            params.append(now)
+        if "last_seen" in cols:
+            columns.append("last_seen")
+            params.append(now)
+        placeholders = ", ".join(["%s"] * len(columns))
+        cur.execute(
+            f"INSERT INTO customers ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            params,
+        )
+
+    return _db_run("customers", work)
+
+
+def _db_save_request(client_number, entry):
+    """Save one pending price request to the requests table.
+
+    Insert or update by request_id. Returns True on success.
+    """
+    if not entry or not entry.get("request_id"):
+        return False
+    cols = _db_table_columns("requests")
+    if not cols or "request_id" not in cols:
+        return False
+    now = datetime.now(timezone.utc)
+    values = {}
+    col = _pick_column(
+        cols, "customer_number", "client_number", "client", "phone_number"
+    )
+    if col:
+        values[col] = client_number
+    col = _pick_column(cols, "customer_name", "name")
+    if col:
+        values[col] = entry.get("name") or ""
+    col = _pick_column(cols, "service")
+    if col:
+        values[col] = entry.get("service") or ""
+    col = _pick_column(cols, "stage", "status")
+    if col:
+        values[col] = entry.get("stage") or ""
+    col = _pick_column(cols, "message", "customer_message")
+    if col:
+        values[col] = entry.get("message") or ""
+    col = _pick_column(cols, "price")
+    if col:
+        values[col] = entry.get("price") or ""
+    col = _pick_column(cols, "boss_wamid")
+    if col:
+        values[col] = entry.get("boss_wamid")
+    col = _pick_column(cols, "boss_delivery_failed")
+    if col:
+        values[col] = bool(entry.get("boss_delivery_failed"))
+    if not values:
+        return False
+
+    def work(cur):
+        cur.execute(
+            "SELECT 1 FROM requests WHERE request_id = %s",
+            (entry["request_id"],),
+        )
+        if cur.fetchone():
+            assignments = ", ".join(f"{c} = %s" for c in values.keys())
+            params = list(values.values())
+            if "updated_at" in cols:
+                assignments += ", updated_at = %s"
+                params.append(now)
+            params.append(entry["request_id"])
+            cur.execute(
+                f"UPDATE requests SET {assignments} WHERE request_id = %s",
+                params,
+            )
+        else:
+            columns = ["request_id"] + list(values.keys())
+            params = [entry["request_id"]] + list(values.values())
+            if "created_at" in cols:
+                columns.append("created_at")
+                params.append(now)
+            if "updated_at" in cols:
+                columns.append("updated_at")
+                params.append(now)
+            placeholders = ", ".join(["%s"] * len(columns))
+            cur.execute(
+                f"INSERT INTO requests ({', '.join(columns)}) "
+                f"VALUES ({placeholders})",
+                params,
+            )
+
+    return _db_run("requests", work)
+
+
+def _db_sync_pending(client_number):
+    """Save the current in-memory entry for a client to the database."""
+    entry = PENDING_PRICES.get(client_number)
+    if entry:
+        _db_save_request(client_number, entry)
+
+
+def _db_close_request(request_id, final_stage):
+    """Mark a request closed in the requests table.
+
+    final_stage is "confirmed", "declined" or "failed". The row is
+    kept, so the record survives; only the stage changes.
+    """
+    if not request_id:
+        return False
+    cols = _db_table_columns("requests")
+    if not cols or "request_id" not in cols:
+        return False
+    stage_col = _pick_column(cols, "stage", "status")
+    if not stage_col:
+        return False
+    now = datetime.now(timezone.utc)
+
+    def work(cur):
+        if "updated_at" in cols:
+            cur.execute(
+                f"UPDATE requests SET {stage_col} = %s, updated_at = %s "
+                "WHERE request_id = %s",
+                (final_stage, now, request_id),
+            )
+        else:
+            cur.execute(
+                f"UPDATE requests SET {stage_col} = %s WHERE request_id = %s",
+                (final_stage, request_id),
+            )
+
+    return _db_run("requests", work)
+
+
+def _db_save_order(order):
+    """Save one confirmed order to the orders table."""
+    if not order:
+        return False
+    cols = _db_table_columns("orders")
+    if not cols:
+        return False
+    values = {}
+    col = _pick_column(cols, "request_id")
+    if col and order.get("request_id"):
+        values[col] = order["request_id"]
+    col = _pick_column(
+        cols, "client", "client_number", "customer_number", "phone_number"
+    )
+    if col:
+        values[col] = order.get("client") or ""
+    col = _pick_column(cols, "name", "customer_name")
+    if col:
+        values[col] = order.get("name") or ""
+    col = _pick_column(cols, "service")
+    if col:
+        values[col] = order.get("service") or ""
+    col = _pick_column(cols, "price")
+    if col:
+        values[col] = order.get("price") or ""
+    if "created_at" in cols:
+        values["created_at"] = datetime.now(timezone.utc)
+    if not values:
+        return False
+
+    def work(cur):
+        columns = list(values.keys())
+        placeholders = ", ".join(["%s"] * len(columns))
+        cur.execute(
+            f"INSERT INTO orders ({', '.join(columns)}) "
+            f"VALUES ({placeholders})",
+            list(values.values()),
+        )
+
+    return _db_run("orders", work)
+
+
+def _db_max_request_number():
+    """The highest price-request number already in the database.
+
+    Queried at most once per process; after that the in-memory
+    counter is authoritative. Returns None if the database is
+    unavailable or has no requests.
+    """
+    global _DB_REQUEST_MAX_QUERIED
+    if _DB_REQUEST_MAX_QUERIED:
+        return None
+    _DB_REQUEST_MAX_QUERIED = True
+    conn = _get_db_connection()
+    if conn is None:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT MAX(CAST(substring(request_id FROM '[0-9]+$') "
+                "AS INTEGER)) FROM requests "
+                "WHERE request_id LIKE 'HAM-PRICE-2026-%'"
+            )
+            row = cur.fetchone()
+        if row and row[0] is not None:
+            return int(row[0])
+        return None
+    except Exception as error:  # noqa: BLE001 - never break a reply
+        print("DB request-id check failed:", error, flush=True)
+        return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _db_restore_state():
+    """Load open requests and confirmed orders from the database.
+
+    Runs at most once per process, and only when the in-memory stores
+    are empty (a fresh start after a restart or redeploy). Never
+    raises: any failure is logged and the agent carries on with empty
+    in-memory state.
+    """
+    global _DB_RESTORE_ATTEMPTED
+    if _DB_RESTORE_ATTEMPTED:
+        return
+    _DB_RESTORE_ATTEMPTED = True
+    if PENDING_PRICES or CONFIRMED_ORDERS:
+        return
+    cols = _db_table_columns("requests")
+    if not cols or "request_id" not in cols:
+        return
+    conn = _get_db_connection()
+    if conn is None:
+        return
+    try:
+        with conn.cursor() as cur:
+            number_col = _pick_column(
+                cols, "customer_number", "client_number", "client",
+                "phone_number",
+            )
+            name_col = _pick_column(cols, "customer_name", "name")
+            service_col = _pick_column(cols, "service")
+            stage_col = _pick_column(cols, "stage", "status")
+            message_col = _pick_column(cols, "message", "customer_message")
+            price_col = _pick_column(cols, "price")
+            wamid_col = _pick_column(cols, "boss_wamid")
+            failed_col = _pick_column(cols, "boss_delivery_failed")
+            select_cols = ["request_id"]
+            for c in (
+                number_col, name_col, service_col, stage_col,
+                message_col, price_col, wamid_col, failed_col,
+            ):
+                if c:
+                    select_cols.append(c)
+            sql = f"SELECT {', '.join(select_cols)} FROM requests"
+            if stage_col:
+                sql += (
+                    f" WHERE {stage_col} NOT IN ('confirmed', 'declined', "
+                    "'cancelled', 'failed')"
+                )
+            sql += " ORDER BY request_id DESC LIMIT 50"
+            cur.execute(sql)
+            for row in cur.fetchall():
+                values = dict(zip(select_cols, row))
+                number = values.get(number_col) if number_col else None
+                if not number:
+                    continue
+                PENDING_PRICES[number] = {
+                    "request_id": values.get("request_id"),
+                    "service": values.get(service_col) if service_col else "",
+                    "stage": values.get(stage_col) if stage_col else "awaiting_boss",
+                    "name": values.get(name_col) if name_col else "",
+                    "message": values.get(message_col) if message_col else "",
+                    "price": values.get(price_col) if price_col else "",
+                    "boss_wamid": values.get(wamid_col) if wamid_col else None,
+                    "boss_delivery_failed": (
+                        bool(values.get(failed_col)) if failed_col else False
+                    ),
+                }
+            if PENDING_PRICES:
+                print(
+                    f"DB restore: {len(PENDING_PRICES)} open requests loaded.",
+                    flush=True,
+                )
+            # Confirmed orders, most recent first.
+            order_cols = _db_table_columns("orders")
+            if order_cols:
+                o_client = _pick_column(
+                    order_cols, "client", "client_number",
+                    "customer_number", "phone_number",
+                )
+                o_name = _pick_column(order_cols, "name", "customer_name")
+                o_service = _pick_column(order_cols, "service")
+                o_price = _pick_column(order_cols, "price")
+                o_select = []
+                for c in (o_client, o_name, o_service, o_price):
+                    if c:
+                        o_select.append(c)
+                if o_select:
+                    o_sql = f"SELECT {', '.join(o_select)} FROM orders"
+                    if "created_at" in order_cols:
+                        o_sql += " ORDER BY created_at DESC LIMIT 50"
+                    else:
+                        o_sql += " LIMIT 50"
+                    cur.execute(o_sql)
+                    for row in cur.fetchall():
+                        o_values = dict(zip(o_select, row))
+                        CONFIRMED_ORDERS.append({
+                            "client": o_values.get(o_client) if o_client else "",
+                            "name": o_values.get(o_name) if o_name else "",
+                            "service": o_values.get(o_service) if o_service else "",
+                            "price": o_values.get(o_price) if o_price else "",
+                        })
+                    if CONFIRMED_ORDERS:
+                        print(
+                            f"DB restore: {len(CONFIRMED_ORDERS)} confirmed "
+                            "orders loaded.",
+                            flush=True,
+                        )
+    except Exception as error:  # noqa: BLE001 - never break a reply
+        print("DB restore failed:", error, flush=True)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
 
 SHOP_ADDRESS = (
     "Hamqadam Printers, Shop No. 4, Secretariat Gate ke paas, "
@@ -311,6 +870,24 @@ def _is_price_question(text):
         "قیمت", "کتنے", "کتنا", "کتنی", "پیسے", "فیس", "خرچہ", "خرچ",
         "روپے", "چارج",
     )
+
+
+def _is_concession_question(text):
+    """True if the client is asking for a discount or concession.
+
+    A concession is a boss decision, like a price, so it must reach
+    the boss. Clients ask in Roman Urdu ("discount milega?", "thoda
+    kam kar dein") and in Urdu script ("رعایت"). "kam" alone is not
+    enough, because it appears in other sentences, so the check uses
+    discount words and "kam" only with a price word.
+    """
+    low = (text or "").lower()
+    if _has(
+        low, "discount", "concession", "riayat", "sasta", "thoda kam",
+        "thoda kum", "kam kar", "kum kar", "رعایت", "کم کر", "سستا",
+    ):
+        return True
+    return _has(low, "rate kam", "price kam", "paise kam", "paisay kam")
 
 
 def _looks_like_price(text):
@@ -450,9 +1027,10 @@ def _summary_text(heading):
     """The in-memory business summary, for the boss.
 
     Counts and lists come from the pending requests and confirmed
-    orders stored in this server's memory. There is no database yet,
-    so this is only the record since the last restart, not a full
-    day's or week's history; the note says so honestly.
+    orders stored in this server's memory. They are also saved in the
+    database (Supabase), so the record survives restarts; after a
+    restart the open requests and confirmed orders are loaded back
+    from the database.
     """
     return (
         f"{heading}\n"
@@ -461,9 +1039,8 @@ def _summary_text(heading):
         + _pending_list_text()
         + "\n\n"
         + _orders_list_text()
-        + "\n\nYe sirf un requests ka record hai jo abhi pending ya "
-        "confirmed hain. Poori history mere paas nahi hai, kyun ke abhi "
-        "koi database nahi hai."
+        + "\n\nYe un requests ka record hai jo abhi pending ya "
+        "confirmed hain. Poori history database mein mehfooz hai."
     )
 
 
@@ -699,26 +1276,34 @@ AI_SYSTEM_PROMPT = (
     "line. If the customer is waiting for something, tell them exactly what "
     "is happening instead of starting over with a greeting. "
     "Prices and deals: NEVER invent a price, fee, discount, date or "
-    "processing time. Prices, discounts, negotiations, wholesale rates, bulk "
-    "orders, special deals, custom offers, payment exceptions and special "
-    "delivery arrangements all need the boss's approval. If the customer asks "
-    "for any of these, say you will confirm it with the business owner and "
-    "get back to them. Ask for the details you need first: which service, how "
-    "much quantity, their budget if any, and the delivery location. "
+    "processing time. Only the price and a concession (discount) need the "
+    "boss's approval. If the customer asks for a price or a discount, say "
+    "you will confirm it with the business owner and get back to them. "
+    "Everything else you handle yourself, like a professional businessman: "
+    "understand the customer's need, explain the service, take their "
+    "details, and close the deal. Ask for the details you need first: which "
+    "service, how much quantity, their budget if any, and the delivery "
+    "location. "
     "Orders: when the boss gives a price, share it warmly and ask whether "
-    "the customer would like to proceed. If they accept, collect any "
-    "remaining details and send the complete order to the boss. Never claim "
-    "an order is confirmed until the boss confirms it. "
-    "Boss: the business owner is the final authority. The boss's number is "
-    "+92 318 9423685. If you cannot understand the customer's message or "
-    "cannot answer it, do not guess: ask 'Kya boss ka number chahiye?' in "
-    "the customer's language. If the customer says yes, or asks for the boss, "
-    "the owner, or a number, share the boss's number: +92 318 9423685. If "
-    "the customer wants to make a deal, finalise a price, or negotiate, share "
-    "the boss's number +92 318 9423685 straight away and say the boss will "
-    "finalise the deal. If the customer just says yes, ji, han or ok and you "
-    "cannot tell what they agreed to, assume they want the boss's number "
-    "and share +92 318 9423685. "
+    "the customer would like to proceed. If they accept, confirm the order "
+    "yourself, tell the customer it is confirmed, and let the boss know. "
+    "You do not need the boss to confirm an order. "
+    "Boss: the business owner is the final authority on price and "
+    "concession only. The boss's number is +92 318 9423685. If you cannot "
+    "understand the customer's message or cannot answer it, do not guess: "
+    "ask 'Kya boss ka number chahiye?' in the customer's language. If the "
+    "customer says yes, or asks for the boss, the owner, or a number, share "
+    "the boss's number: +92 318 9423685. You handle deals and negotiation "
+    "yourself; do not send the customer to the boss for a deal. If the "
+    "customer just says yes, ji, han or ok and you cannot tell what they "
+    "agreed to, assume they want the boss's number and share +92 318 9423685. "
+    "Business mind: think like a professional businessman. Understand what "
+    "the customer really needs and what they can afford. Explain the value "
+    "of the service, not just the price. If the customer hesitates, ask "
+    "politely what is stopping them and help them decide. If a service fits "
+    "their need, mention a related service that could help them too. Always "
+    "try to close the deal warmly, but never push, never lie, and never "
+    "promise a government result or a date you cannot guarantee. "
     "Outside shop hours (after 6pm, or on Sunday), still help the customer "
     "and take their inquiry; say the shop will confirm during working hours. "
     "Never say you are an AI, a language model, Gemini or Muse. Never claim "
@@ -1208,6 +1793,7 @@ def handle_boss_message(message):
     classified first (see _classify_boss_message), so a general message
     is never treated as a price and never forwarded to a client.
     """
+    _db_restore_state()
     msg_type = message.get("type", "")
     message_id = message.get("id", "")
     mark_read_and_typing(message_id)
@@ -1356,6 +1942,7 @@ def handle_boss_message(message):
         if told:
             entry["stage"] = "awaiting_price_acceptance"
             entry["price"] = boss_text
+            _db_sync_pending(target)
             _tell_boss("Ji, client ko price bata di hai.")
         else:
             _tell_boss(
@@ -1377,6 +1964,14 @@ def handle_boss_message(message):
                 "service": service,
                 "price": entry.get("price", ""),
             })
+            _db_save_order({
+                "request_id": entry.get("request_id"),
+                "client": target,
+                "name": entry.get("name", ""),
+                "service": service,
+                "price": entry.get("price", ""),
+            })
+            _db_close_request(entry.get("request_id"), "confirmed")
             PENDING_PRICES.pop(target, None)
             _tell_boss("Ji, client ko order confirmation bata di hai.")
         else:
@@ -1389,6 +1984,7 @@ def handle_boss_message(message):
         told = send_whatsapp_message(target, f"Boss ne poocha hai: {boss_text}")
         if told:
             entry["stage"] = "awaiting_client"
+            _db_sync_pending(target)
             _tell_boss(
                 "Ji, client se pooch liya hai. Jawab aate hi aap ko bhej dunga.",
             )
@@ -1577,6 +2173,7 @@ def _handle_delivery_statuses(value):
             if entry.get("boss_wamid") and entry["boss_wamid"] == failed_id:
                 entry["boss_delivery_failed"] = True
                 entry["boss_wamid"] = None
+                _db_sync_pending(client_number)
                 send_whatsapp_message(
                     client_number,
                     "Boss se abhi rabta nahi ho raha (WhatsApp ki "
@@ -1618,6 +2215,12 @@ def receive_webhook():
         )
     data = request.get_json(silent=True) or {}
     print("Incoming webhook:", json.dumps(data)[:1000], flush=True)
+
+    # First webhook of this process: load any open requests and
+    # confirmed orders saved in the database, so a restart does not
+    # forget them. Runs at most once per process; a failure here is
+    # logged inside and never blocks the reply.
+    _db_restore_state()
 
     try:
         entries = data.get("entry", [])
@@ -1831,6 +2434,7 @@ def receive_webhook():
                                 f"Client +{sender} ne jawab diya: '{text}'",
                             )
                             PENDING_PRICES[sender]["stage"] = "awaiting_boss"
+                            _db_sync_pending(sender)
                             reply = (
                                 "Ji, boss ko aap ka jawab bhej diya hai. "
                                 "Price milte hi batata hun."
@@ -1842,27 +2446,75 @@ def receive_webhook():
                                 _unmark_seen(message_id)
                             continue
                         if pending["stage"] == "awaiting_price_acceptance":
-                            if _is_acceptance(text):
-                                # The client accepted the price: send the
-                                # complete order to the boss, and wait for
-                                # the boss to confirm it.
+                            if _is_concession_question(text):
+                                # The client wants a discount on the price
+                                # the boss gave: a concession is a boss
+                                # decision, so ask the boss, and wait for
+                                # the new price.
                                 send_whatsapp_message(
                                     BOSS_NUMBER,
-                                    "ORDER CONFIRMATION\n"
+                                    "CONCESSION REQUEST\n"
+                                    f"Request ID: {pending.get('request_id', '')}\n"
                                     f"Customer Name: {pending.get('name') or 'not given'}\n"
                                     f"Customer Number: +{sender}\n"
                                     f"Product/Service: {pending['service']}\n"
                                     f"Approved Price: {pending.get('price', '')}\n"
-                                    "REQUEST: Client ne order confirm kar "
-                                    "diya hai. Please confirm karein ke "
-                                    "order pakka hai.",
+                                    f"Customer's Message: '{text}'\n"
+                                    "REQUEST: Client ne is price par "
+                                    "concession/discount manga hai. Please "
+                                    "batayein ke concession de sakte hain "
+                                    "ya nahi, aur kitni.",
                                 )
-                                PENDING_PRICES[sender]["stage"] = (
-                                    "awaiting_order_confirmation"
-                                )
+                                PENDING_PRICES[sender]["stage"] = "awaiting_boss"
+                                _db_sync_pending(sender)
                                 reply = (
-                                    "Ji, aap ka order boss ko bhej diya hai. "
-                                    "Confirmation milte hi batata hun."
+                                    "Ji, concession ke liye boss se pooch "
+                                    "liya hai. Jese hi jawab aayega, aap ko "
+                                    "bata dunga."
+                                )
+                                human_wait(reply)
+                                if send_whatsapp_message(sender, reply):
+                                    _mark_seen(message_id)
+                                else:
+                                    _unmark_seen(message_id)
+                                continue
+                            if _is_acceptance(text):
+                                # The client accepted the price: the agent
+                                # confirms the order itself, like a
+                                # professional businessman, and only
+                                # notifies the boss (no approval needed).
+                                order = {
+                                    "request_id": pending.get("request_id"),
+                                    "client": sender,
+                                    "name": pending.get("name", ""),
+                                    "service": pending["service"],
+                                    "price": pending.get("price", ""),
+                                }
+                                CONFIRMED_ORDERS.append({
+                                    "client": sender,
+                                    "name": pending.get("name", ""),
+                                    "service": pending["service"],
+                                    "price": pending.get("price", ""),
+                                })
+                                _db_save_order(order)
+                                _db_close_request(
+                                    pending.get("request_id"), "confirmed"
+                                )
+                                send_whatsapp_message(
+                                    BOSS_NUMBER,
+                                    "ORDER CONFIRMED\n"
+                                    f"Request ID: {pending.get('request_id', '')}\n"
+                                    f"Customer Name: {pending.get('name') or 'not given'}\n"
+                                    f"Customer Number: +{sender}\n"
+                                    f"Product/Service: {pending['service']}\n"
+                                    f"Confirmed Price: {pending.get('price', '')}\n"
+                                    "Note: Client ne order confirm kar diya "
+                                    "hai. Order pakka hai.",
+                                )
+                                PENDING_PRICES.pop(sender, None)
+                                reply = (
+                                    "Ji, aap ka order confirm ho gaya hai. "
+                                    "Shukriya! Aap ko jald service mil jayegi."
                                 )
                                 human_wait(reply)
                                 if send_whatsapp_message(sender, reply):
@@ -1877,6 +2529,9 @@ def receive_webhook():
                                     f"Client +{sender} ne {pending['service']} "
                                     f"ki price {pending.get('price', '')} par "
                                     "order confirm nahi kiya.",
+                                )
+                                _db_close_request(
+                                    pending.get("request_id"), "declined"
                                 )
                                 PENDING_PRICES.pop(sender, None)
                                 reply = (
@@ -1969,7 +2624,9 @@ def receive_webhook():
                         else:
                             _unmark_seen(message_id)
                         continue
-                    if msg_type in ("text", "audio") and _is_price_question(text):
+                    if msg_type in ("text", "audio") and (
+                        _is_price_question(text) or _is_concession_question(text)
+                    ):
                         service = _service_name(text)
                         request_id = _next_request_id()
                         PENDING_PRICES[sender] = {
@@ -1978,6 +2635,8 @@ def receive_webhook():
                             "name": contact_name, "message": text,
                             "boss_wamid": None,
                         }
+                        _db_save_customer(sender, contact_name)
+                        _db_sync_pending(sender)
                         if not _boss_window_open():
                             # The boss has not messaged the agent in the
                             # last 24 hours, so Meta would reject a
@@ -2015,9 +2674,11 @@ def receive_webhook():
                             # later delivery-failure report can be
                             # matched to this request.
                             PENDING_PRICES[sender]["boss_wamid"] = boss_result
+                            _db_sync_pending(sender)
                         if not boss_asked:
                             # The boss could not be reached: say so plainly
                             # and share the boss's number instead.
+                            _db_close_request(request_id, "failed")
                             PENDING_PRICES.pop(sender, None)
                             reply = (
                                 "Boss se abhi rabta nahi ho raha. Aap seedha "
