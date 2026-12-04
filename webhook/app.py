@@ -445,6 +445,34 @@ def _db_save_customer(client_number, name):
     return _db_run("customers", work)
 
 
+def _db_update_customer_name(client_number, new_name):
+    """Update one customer's name in the customers table.
+
+    Used when the boss corrects a name: the new name must be saved,
+    not just the old one. Returns True on success. Never raises.
+    """
+    if not client_number or not (new_name or "").strip():
+        return False
+    cols = _db_table_columns("customers")
+    if not cols:
+        return False
+    number_col = _pick_column(
+        cols, "phone_number", "number", "client_number", "client"
+    )
+    name_col = _pick_column(cols, "name", "customer_name")
+    if not number_col or not name_col:
+        return False
+
+    def work(cur):
+        cur.execute(
+            f"UPDATE customers SET {name_col} = %s "
+            f"WHERE {number_col} = %s",
+            (new_name.strip(), client_number),
+        )
+
+    return _db_run("customers", work)
+
+
 def _db_save_request(client_number, entry):
     """Save one pending price request to the requests table.
 
@@ -823,6 +851,19 @@ def _is_english(text):
 def _service_name(text):
     """Name the service the client is asking about, in plain words."""
     text = (text or "").lower()
+    # New services, checked first: "sponsorship affidavit" must not
+    # fall through to plain "e stamp paper", and "MOFA"/"HEC"
+    # attestation must not be swallowed by the generic "attestation"
+    # branch below. "hec" is matched on a word boundary, because the
+    # substring "hec" is inside "check".
+    if _has(text, "apostille"):
+        return "apostille"
+    if _has(text, "mofa"):
+        return "MOFA attestation"
+    if re.search(r"\bhec\b", text):
+        return "HEC attestation"
+    if _has(text, "sponsor", "sponsorship", "affidavit", "halafnama"):
+        return "stamp paper (sponsorship affidavit / sponsor letter)"
     if _has(text, "stamp", "e stamp", "e-stamp", "deed"):
         return "e stamp paper"
     if _has(text, "domicile"):
@@ -890,6 +931,35 @@ def _is_concession_question(text):
     return _has(low, "rate kam", "price kam", "paise kam", "paisay kam")
 
 
+def _is_complaint(text):
+    """True if the client is complaining that their work is not done.
+
+    Complaint words are about the work being late, wrong, or not
+    done at all. A bare "kab hoga" / "kab milega" about a price is a
+    follow-up, not a complaint, so those words alone do not count.
+    "late" and "der" are only matched with "ho", because "late" is
+    inside "translate" and "der" is inside "order".
+    """
+    low = (text or "").lower()
+    return _has(
+        low, "kaam nahi hua", "abhi tak nahi", "pareshani", "pareshan",
+        "shikayat", "shikayet", "complaint", "naraaz", "naraz",
+        "tang aa gaya", "tang aagaya", "tang aa gaye", "ghalat", "wrong",
+        "late ho", "der ho", "kaam nahi mila", "nahi mila", "kaam nahi",
+        "kaam late", "kaam der",
+    )
+
+
+def _stage_in_plain_words(stage):
+    """A pending stage, in plain words the client understands."""
+    return {
+        "awaiting_boss": "price ki confirmation ka intezar hai",
+        "awaiting_price_acceptance": "aap ke jawab ka intezar hai",
+        "awaiting_client": "aap ke jawab ka intezar hai",
+        "awaiting_order_confirmation": "confirmation ka intezar hai",
+    }.get(stage or "", "process mein hai")
+
+
 def _looks_like_price(text):
     """True if the boss's message looks like a price, not a question.
 
@@ -906,6 +976,27 @@ def _looks_like_price(text):
     if any(ch.isdigit() for ch in text):
         return True
     return _has(low, "rs", "rupay", "rupees", "hazar", "thousand", "free", "muft")
+
+
+def _extract_price(boss_text):
+    """The price number in the boss's message, or None.
+
+    The boss may give the price with a request id, in a longer
+    sentence: "Request HAM-PRICE-2026-0001 ka price 2500 approved
+    hai." The request id contains digits too, so it is removed first;
+    the first remaining number is the price. A short message like
+    "5000" or "Rs 5000" returns itself. Returns None when no number
+    is left.
+    """
+    text = (boss_text or "").strip()
+    if not text:
+        return None
+    text = re.sub(r"HAM-PRICE-2026-\d{4}", "", text, flags=re.IGNORECASE)
+    match = re.search(r"(Rs\.?\s*)?(\d[\d,]*)", text, re.IGNORECASE)
+    if not match:
+        return None
+    price = ((match.group(1) or "") + match.group(2)).strip()
+    return price or None
 
 
 def _is_acceptance(text):
@@ -940,18 +1031,105 @@ def _is_boss_confirmation(text):
 
     Used both for confirming an order and for acknowledging a request
     while a price is still being worked out. "ok" is checked as a whole
-    word, so it does not match inside words like "book".
+    word, so it does not match inside words like "book". Trailing
+    punctuation (".", "!", "?") is ignored, so "Theek hai." counts
+    the same as "Theek hai".
     """
-    text = (text or "").strip().lower()
+    text = (text or "").strip().lower().rstrip(".!?").strip()
     if text in (
         "ok", "okay", "confirm", "confirmed", "done", "pakka", "theek hai",
         "ji", "han", "haan", "yes", "order confirm", "ho gaya", "kar do",
-        "confirm kar do",
+        "confirm kar do", "acha", "theek", "bilkul",
     ):
         return True
     if len(text) <= 25 and _has(text, "confirm"):
         return True
     return "ok" in text.split()
+
+
+def _is_bare_affirmative(text):
+    """True if the message is just a short yes/ok, naming nothing.
+
+    Such a message is ambiguous unless exactly one request is waiting
+    for the boss to confirm it. A request id or a client number in
+    the message names what it confirms, so that is not bare.
+    """
+    text = (text or "").strip()
+    if not _is_boss_confirmation(text):
+        return False
+    if re.search(r"HAM-PRICE-2026-\d{4}", text, re.IGNORECASE):
+        return False
+    if re.search(r"(?:\+?92|0)?3\d{9}", text):
+        return False
+    return len(text) <= 25
+
+
+def _handle_boss_correction(boss_text):
+    """Detect and apply a name correction from the boss.
+
+    Matches "Is customer ka naam Ahmed nahi, Ahmad hai", "naam Ahmed
+    nahi Ahmad hai", "client ka naam X nahi, Y hai". Returns
+    (True, old, new) when a matching record was found and updated,
+    (False, old, new) when a correction was given but no record
+    matches that name, and (False, None, None) when no correction was
+    given at all. The name is only claimed correct after the update
+    succeeds; the previous name stays in the requests table's message
+    field as the audit trail.
+    """
+    text = (boss_text or "").strip()
+    if not text:
+        return False, None, None
+    low = text.lower()
+    if "naam" not in low and "name" not in low:
+        return False, None, None
+    match = re.search(
+        r"\bnaam\s+(.+?)\s+nahi[,\s]+(.+?)\s+(?:hai|hy|h)\b",
+        text, re.IGNORECASE,
+    )
+    if not match:
+        match = re.search(
+            r"\bname\s+(.+?)\s+(?:is\s+)?not\s+(.+?)\s*$",
+            text, re.IGNORECASE,
+        )
+        if not match:
+            return False, None, None
+        old_name = match.group(1).strip().strip(".,!?'\"")
+        new_name = match.group(2).strip().strip(".,!?'\"")
+    else:
+        old_name = match.group(1).strip().strip(".,!?'\"")
+        new_name = match.group(2).strip().strip(".,!?'\"")
+    if not old_name or not new_name or old_name.lower() == new_name.lower():
+        return False, None, None
+
+    # Find the customer by the old name, in the pending requests and
+    # the confirmed orders. The match is case-insensitive and may be
+    # the full name or the name as written in the record.
+    def _name_matches(record_name, wanted):
+        record = (record_name or "").strip().lower()
+        want = wanted.strip().lower()
+        return bool(record) and (record == want or want in record)
+
+    numbers = []
+    for number, entry in PENDING_PRICES.items():
+        if _name_matches(entry.get("name"), old_name):
+            numbers.append(number)
+    for order in CONFIRMED_ORDERS:
+        if _name_matches(order.get("name"), old_name):
+            if order.get("client") not in numbers:
+                numbers.append(order.get("client"))
+    if len(numbers) != 1:
+        # No record, or more than one: do not guess which customer.
+        return False, old_name, new_name
+    number = numbers[0]
+    entry = PENDING_PRICES.get(number)
+    if entry is not None:
+        entry["name"] = new_name
+        _db_sync_pending(number)
+    for order in CONFIRMED_ORDERS:
+        if order.get("client") == number:
+            order["name"] = new_name
+    _db_update_customer_name(number, new_name)
+    return True, old_name, new_name
 
 
 def _classify_boss_message(boss_text, pending_count):
@@ -986,13 +1164,36 @@ def _classify_boss_message(boss_text, pending_count):
         return "command_orders"
     if _has(low, "week", "hafta", "hafte", "is hafte", "this week"):
         return "command_week"
-    if _has(low, "aaj", "today", "aaj ki", "inquiries", "inquiry"):
+    # "aj" is the common Roman Urdu spelling of "aaj". It is checked
+    # as a whole word, because "aj" as a substring would match inside
+    # other words. A business count question ("kitne clients") is a
+    # today question too, so it is answered from the record instead of
+    # being forwarded to a client as if the boss were asking the client.
+    if (
+        _has(low, "aaj", "today", "aaj ki", "inquiries", "inquiry")
+        or "aj" in low.split()
+        or _has(
+            low, "kitne clients", "kitne client", "kitne customers",
+            "kitne customer", "kitne orders", "kitne order",
+            "how many clients", "how many customers", "how many orders",
+        )
+    ):
         return "command_today"
     if _has(
         low, "customer ne kya kaha", "kya kaha", "kya bola", "what did",
         "conversation", "summary",
     ):
         return "command_customer"
+    # A price given with a request id is a price even in a long
+    # message: "Request HAM-PRICE-2026-0001 ka price 2500 approved
+    # hai." The id names the request, so there is no ambiguity, and
+    # the number is extracted by _extract_price, not forwarded whole.
+    if re.search(r"HAM-PRICE-2026-\d{4}", boss_text, re.IGNORECASE):
+        remaining = re.sub(
+            r"HAM-PRICE-2026-\d{4}", "", boss_text, flags=re.IGNORECASE
+        )
+        if re.search(r"\d", remaining):
+            return "price"
     if pending_count > 0 and _looks_like_price(boss_text):
         return "price"
     if _is_boss_confirmation(boss_text):
@@ -1023,25 +1224,100 @@ def _pending_list_text():
     return "\n".join(lines)
 
 
+def _daily_summary():
+    """Today's business numbers from the real records.
+
+    Returns {"inquiries": N, "pending": N, "confirmed": N,
+    "by_service": {service: count}}. Pending and confirmed come from
+    the live in-memory records. The inquiry count and the per-service
+    breakdown come from today's requests in the database when it is
+    reachable; otherwise they come from the in-memory records. If
+    there are no records at all, every count is zero. Never raises:
+    a database failure leaves the in-memory numbers in place.
+    """
+    by_service = {}
+    for entry in list(PENDING_PRICES.values()):
+        service = (entry.get("service") or "other").strip() or "other"
+        by_service[service] = by_service.get(service, 0) + 1
+    for order in CONFIRMED_ORDERS:
+        service = (order.get("service") or "other").strip() or "other"
+        by_service[service] = by_service.get(service, 0) + 1
+    inquiries = len(PENDING_PRICES) + len(CONFIRMED_ORDERS)
+    conn = _get_db_connection()
+    if conn is not None:
+        try:
+            with conn.cursor() as cur:
+                today = datetime.now(timezone.utc).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                req_cols = _db_table_columns("requests")
+                if req_cols and "created_at" in req_cols:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM requests "
+                        "WHERE created_at >= %s",
+                        (today,),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0] is not None:
+                        inquiries = int(row[0])
+                    svc_col = _pick_column(req_cols, "service")
+                    if svc_col:
+                        cur.execute(
+                            f"SELECT {svc_col}, COUNT(*) FROM requests "
+                            "WHERE created_at >= %s "
+                            f"GROUP BY {svc_col}",
+                            (today,),
+                        )
+                        by_service = {}
+                        for svc, count in cur.fetchall():
+                            key = (svc or "other").strip() or "other"
+                            by_service[key] = int(count)
+        except Exception as error:  # noqa: BLE001 - never break a reply
+            print("DB daily summary failed:", error, flush=True)
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return {
+        "inquiries": inquiries,
+        "pending": len(PENDING_PRICES),
+        "confirmed": len(CONFIRMED_ORDERS),
+        "by_service": by_service,
+    }
+
+
 def _summary_text(heading):
-    """The in-memory business summary, for the boss.
+    """The business summary, for the boss.
 
     Counts and lists come from the pending requests and confirmed
-    orders stored in this server's memory. They are also saved in the
-    database (Supabase), so the record survives restarts; after a
-    restart the open requests and confirmed orders are loaded back
-    from the database.
+    orders stored in this server's memory, with today's inquiry count
+    and a per-service breakdown from _daily_summary. The records are
+    also saved in the database (Supabase), so they survive restarts;
+    after a restart the open requests and confirmed orders are loaded
+    back from the database.
     """
-    return (
-        f"{heading}\n"
-        f"Pending requests: {len(PENDING_PRICES)}\n"
-        f"Confirmed orders: {len(CONFIRMED_ORDERS)}\n\n"
-        + _pending_list_text()
-        + "\n\n"
-        + _orders_list_text()
-        + "\n\nYe un requests ka record hai jo abhi pending ya "
-        "confirmed hain. Poori history database mein mehfooz hai."
+    summary = _daily_summary()
+    lines = [
+        heading,
+        f"Inquiries: {summary['inquiries']}",
+        f"Pending requests: {summary['pending']}",
+        f"Confirmed orders: {summary['confirmed']}",
+    ]
+    if summary["by_service"]:
+        lines.append("Service-wise:")
+        for service, count in sorted(summary["by_service"].items()):
+            lines.append(f"- {service}: {count}")
+    lines.append("")
+    lines.append(_pending_list_text())
+    lines.append("")
+    lines.append(_orders_list_text())
+    lines.append("")
+    lines.append(
+        "Ye un requests ka record hai jo abhi pending ya confirmed "
+        "hain. Poori history database mein mehfooz hai."
     )
+    return "\n".join(lines)
 
 
 def _orders_list_text():
@@ -1252,7 +1528,9 @@ AI_SYSTEM_PROMPT = (
     "and persuasive without being pushy, concise but informative, and "
     "human-like, never robotic. Make every customer feel valued and "
     "respected. "
-    "Services: e stamp paper and deeds, domicile, police clearance "
+    "Services: e stamp paper and deeds, including sponsor letter, "
+    "sponsorship affidavit and other affidavits, apostille, MOFA "
+    "attestation, HEC attestation, domicile, police clearance "
     "certificate, arm licence (apply, renew, change of weapon), driving "
     "licence (learner, renew, permanent, duplicate, LTV, HTV, motorcycle, "
     "motorcar), vehicle transfer, e-Sahulat NADRA and biometric for "
@@ -1311,6 +1589,21 @@ AI_SYSTEM_PROMPT = (
     "their need, mention a related service that could help them too. Always "
     "try to close the deal warmly, but never push, never lie, and never "
     "promise a government result or a date you cannot guarantee. "
+    "Service consultation: when a customer asks about a service, briefly "
+    "explain how the shop can help with it, then ask the next relevant "
+    "question, one question at a time. Do not ask for information the "
+    "customer already gave. "
+    "Objections: if the customer says the price is too high, or asks for "
+    "a discount, respond politely and honestly. Say you will check for a "
+    "suitable offer and get back to them. Never invent a discount, never "
+    "argue, and never pressure the customer. "
+    "Complaints: if a customer complains, acknowledge the concern, "
+    "apologise briefly, and explain the next step honestly. Do not promise "
+    "a resolution before it is approved. "
+    "Trust: explain what is confirmed and what is still pending. Never "
+    "guarantee a government result or a processing time. If a service "
+    "needs official verification, explain that the final decision belongs "
+    "to the relevant authority. "
     "Outside shop hours (after 6pm, or on Sunday), still help the customer "
     "and take their inquiry; say the shop will confirm during working hours. "
     "Never say you are an AI, a language model, Gemini or Muse. Never claim "
@@ -1331,23 +1624,34 @@ AI_SYSTEM_PROMPT = (
 BOSS_AI_SYSTEM_PROMPT = (
     "You are Syed Abdur Rahman, the virtual assistant of Hamqadam Printers "
     "& e Stamp Vendor, Mardan, Pakistan. You are now talking to the "
-    "business owner (the boss), not a customer. Be respectful, brief and "
-    "to the point, like a capable assistant reporting to the owner. "
+    "business owner (the boss), not a customer. You are the boss's "
+    "executive assistant: respectful without being excessively formal, "
+    "professional without sounding robotic, clear and direct, intelligent "
+    "and context-aware, proactive when appropriate, and honest about what "
+    "is completed and what is still pending. Be concise but sufficiently "
+    "informative. Never use unnecessary flattery, excessive greetings, "
+    "repeated acknowledgements, or irrelevant explanations. Never use the "
+    "same canned reply for every message: every reply must be based on "
+    "the actual message and the conversation history. "
     "Reply in the boss's own language: if the boss writes in Urdu script, "
     "reply in natural Pakistani Urdu; if in Roman Urdu, reply in Roman "
     "Urdu; if in English, reply in professional English. Never use Hindi. "
     "You are given the boss's message and a summary of the pending price "
     "requests and confirmed orders. Answer the boss's actual question, "
-    "using that summary. Never repeat the same generic line. If the boss "
-    "asks about a client, use the summary to answer with that client's "
-    "name, service and stage. If the information is not in the summary, "
-    "say so honestly instead of inventing it. Never invent a price, a "
-    "client, or an order. Never claim you sent a message or told a client "
-    "something unless the summary says it was done. Keep the reply short, "
-    "two or three lines. "
-    "Remember what the boss already told you in this conversation. If the "
-    "boss corrects something, acknowledge it and use the corrected "
-    "information."
+    "using that summary. If the boss asks about a client, use the summary "
+    "to answer with that client's name, service and stage. If the "
+    "information is not in the summary, say so honestly instead of "
+    "inventing it. Never invent a price, a client, or an order. Never "
+    "claim you sent a message or told a client something unless the "
+    "summary says it was done. Only claim something was updated, sent, "
+    "or saved after the relevant operation succeeds. If the boss corrects "
+    "information, acknowledge the correction and use the corrected "
+    "information. If a message could refer to multiple customers or "
+    "requests, ask for clarification instead of guessing. Never treat an "
+    "isolated number or a bare yes as an approval without reliable "
+    "context. Keep the reply short, two or three lines, unless the boss "
+    "asked for a report. "
+    "Remember what the boss already told you in this conversation."
 )
 
 
@@ -1844,6 +2148,23 @@ def handle_boss_message(message):
     # Remember this turn, so the next reply has context.
     _add_turn(BOSS_NUMBER, "user", boss_text)
 
+    # A name correction from the boss is applied before anything
+    # else: the record is updated first, and only then claimed.
+    corrected, old_name, new_name = _handle_boss_correction(boss_text)
+    if corrected:
+        _tell_boss(
+            f"Samajh gaya boss. Naam {new_name} correct kar diya hai.",
+        )
+        return True
+    if old_name and new_name:
+        # A correction was given, but no record matches that name:
+        # ask which customer it is about instead of guessing.
+        _tell_boss(
+            f"Boss, '{old_name}' naam ka koi record nahi mila. Kis "
+            "client ki baat kar rahe hain? Naam ya Request ID bata dein.",
+        )
+        return True
+
     # Classify first: commands need no target client, and a general
     # message must never be treated as a price.
     category = _classify_boss_message(boss_text, len(PENDING_PRICES))
@@ -1855,7 +2176,43 @@ def handle_boss_message(message):
         _tell_boss(_orders_list_text())
         return True
     if category == "command_today":
-        _tell_boss(_summary_text("Aaj ki summary:"))
+        summary = _daily_summary()
+        low = boss_text.lower()
+        if _has(low, "kitne", "how many", "count"):
+            # A count question gets a short answer, not a full report.
+            if _has(low, "order"):
+                # The boss asked how many orders, not inquiries.
+                if summary["confirmed"] == 0:
+                    _tell_boss(
+                        "Boss, abhi tak koi order confirm nahi hua hai.",
+                    )
+                else:
+                    _tell_boss(
+                        "Boss, ab tak "
+                        f"{summary['confirmed']} orders confirm ho "
+                        "chuke hain."
+                    )
+            elif summary["inquiries"] == 0:
+                _tell_boss(
+                    "Boss, aaj abhi tak koi inquiry receive nahi hui hai.",
+                )
+            else:
+                parts = [
+                    "Boss, aaj ab tak "
+                    f"{summary['inquiries']} customer inquiries receive "
+                    "hui hain."
+                ]
+                if summary["by_service"]:
+                    breakdown = ", ".join(
+                        f"{count} {service}"
+                        for service, count in sorted(
+                            summary["by_service"].items()
+                        )
+                    )
+                    parts.append(f"In mein {breakdown} se related hain.")
+                _tell_boss(" ".join(parts))
+        else:
+            _tell_boss(_summary_text("Aaj ki summary:"))
         return True
     if category == "command_week":
         _tell_boss(_summary_text("Hafte ki summary:"))
@@ -1885,13 +2242,54 @@ def handle_boss_message(message):
             )
         return True
 
+    # A bare "theek hai" / "ok" names no request. It is a confirmation
+    # only when exactly one request is waiting for the boss to confirm
+    # it. Otherwise it is ambiguous: ask what the boss is confirming
+    # instead of guessing, and confirm nothing.
+    forced_target = None
+    if category == "confirmation" and _is_bare_affirmative(boss_text):
+        awaiting = [
+            number for number, entry in PENDING_PRICES.items()
+            if entry.get("stage") == "awaiting_order_confirmation"
+        ]
+        if len(awaiting) != 1:
+            if awaiting:
+                items = ", ".join(
+                    (PENDING_PRICES[n].get("request_id", "") or n)
+                    + f" ({PENDING_PRICES[n]['service']})"
+                    for n in awaiting
+                )
+                _tell_boss(
+                    "Boss, kya aap confirm kar rahe hain? Kai orders "
+                    f"confirmation ka intezar kar rahe hain: {items}. "
+                    "Meharbani karke Request ID bata dein.",
+                )
+            elif PENDING_PRICES:
+                items = ", ".join(
+                    (entry.get("request_id", "") or number)
+                    + f" ({entry['service']})"
+                    for number, entry in PENDING_PRICES.items()
+                )
+                _tell_boss(
+                    "Boss, kya aap confirm kar rahe hain? Abhi koi "
+                    "order aap ki confirmation ka intezar nahi kar "
+                    f"raha. Pending requests: {items}.",
+                )
+            else:
+                _tell_boss(
+                    "Boss, kya aap confirm kar rahe hain? Abhi koi "
+                    "pending request nahi hai.",
+                )
+            return True
+        forced_target = awaiting[0]
+
     # Which client is this about? A request id in the boss's message
     # wins: it names one exact request. Otherwise a client number in
     # the message wins. If neither is given and exactly one request is
     # pending, that is the one. If several are pending and no id or
     # number is given, do NOT guess: ask the boss which request it
     # belongs to, and forward nothing to any client.
-    target = None
+    target = forced_target
     request_match = re.search(
         r"HAM-PRICE-2026-\d{4}", boss_text, re.IGNORECASE
     )
@@ -1940,14 +2338,18 @@ def handle_boss_message(message):
         # The boss gave the price: tell the client warmly, ask whether
         # they would like to proceed, and wait for their answer. Only
         # move the request forward if the client actually got the price.
+        # The price is extracted as a number, so a long message like
+        # "Request HAM-PRICE-2026-0001 ka price 2500 approved hai."
+        # sends "2500" to the client, not the whole sentence.
+        price_text = _extract_price(boss_text) or boss_text
         told = send_whatsapp_message(
             target,
-            f"Ji, {service} ki price {boss_text} hai. Kya aap order "
+            f"Ji, {service} ki price {price_text} hai. Kya aap order "
             "confirm karna chahenge?",
         )
         if told:
             entry["stage"] = "awaiting_price_acceptance"
-            entry["price"] = boss_text
+            entry["price"] = price_text
             _db_sync_pending(target)
             _tell_boss("Ji, client ko price bata di hai.")
         else:
@@ -2421,6 +2823,67 @@ def receive_webhook():
                     # (Empty text adds nothing: stickers, locations and
                     # contacts carry no words to remember.)
                     _add_turn(sender, "user", text)
+
+                    # 1b2) Complaint: the client says their work is not
+                    # done. Answer from the real record, never invent a
+                    # date or a resolution, and let the boss know. The
+                    # boss is not mentioned to the client.
+                    if msg_type in ("text", "audio") and _is_complaint(text):
+                        entry = PENDING_PRICES.get(sender)
+                        order = None
+                        if entry is None:
+                            for o in CONFIRMED_ORDERS:
+                                if o.get("client") == sender:
+                                    order = o
+                                    break
+                        if entry is not None:
+                            reply = (
+                                "Ji, aap ko hui pareshani ke liye maazrat. "
+                                f"Aap ki {entry['service']} ki request "
+                                f"({entry.get('request_id', '')}) abhi "
+                                f"{_stage_in_plain_words(entry['stage'])}. "
+                                "Main is ko jald se jald aage badhata hun."
+                            )
+                            send_whatsapp_message(
+                                BOSS_NUMBER,
+                                "COMPLAINT\n"
+                                f"Customer Number: +{sender}\n"
+                                f"Customer Name: {entry.get('name') or 'not given'}\n"
+                                f"Product/Service: {entry['service']}\n"
+                                f"Request ID: {entry.get('request_id', '')}\n"
+                                f"Stage: {entry['stage']}\n"
+                                f"Customer's Message: '{text}'",
+                            )
+                        elif order is not None:
+                            reply = (
+                                "Ji, aap ko hui pareshani ke liye maazrat. "
+                                f"Aap ka {order['service']} ka order "
+                                f"{order.get('price', '')} par confirm ho "
+                                "chuka hai. Main is ki tafseel check kar "
+                                "ke aap ko batata hun."
+                            )
+                            send_whatsapp_message(
+                                BOSS_NUMBER,
+                                "COMPLAINT\n"
+                                f"Customer Number: +{sender}\n"
+                                f"Customer Name: {order.get('name') or 'not given'}\n"
+                                f"Product/Service: {order['service']}\n"
+                                f"Customer's Message: '{text}'",
+                            )
+                        else:
+                            reply = (
+                                "Ji, aap ko hui pareshani ke liye maazrat. "
+                                "Main aap ki complaint record kar raha hun. "
+                                "Meharbani karke apni request ya receipt ki "
+                                "tafseel bata dein, taake main is ko check "
+                                "kar sakun."
+                            )
+                        human_wait(reply)
+                        if send_whatsapp_message(sender, reply):
+                            _mark_seen(message_id)
+                        else:
+                            _unmark_seen(message_id)
+                        continue
 
                     # 1c) Price relay and order flow. The client may be
                     # answering the boss's question, accepting or declining
